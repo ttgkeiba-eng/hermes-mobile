@@ -13,7 +13,19 @@ export const DEFAULT_SETTINGS = {
   base_capital: 160000, // 記録を始めたときの資金
   risk_limit_pct: 8, // 持っている株が全部損切りになったときの損失の上限（資金比 %）
   stop_pct: 8, // 1銘柄の損切り幅の標準（買値比 %）
+  trail_pct: 10, // 買ってからの一番高い終値から、何 % 下に売る線を置くか（線は上げるだけ）
   pause_pct: 20, // 資金がここまで減ったら新しく買わない（%）
+};
+export const BENCH = "1306"; // 比べる相手（TOPIX連動ETF）
+
+// 売った理由。rule が true なら、決めた通りの売り。
+export const EXIT_REASONS = {
+  stop: { label: "最初の損切りの線に届いた", rule: true },
+  trail: { label: "上げた線に届いた", rule: true },
+  review: { label: "見直す日に伸びていなかった", rule: true },
+  early: { label: "線に届く前に利益を確定した", rule: false },
+  late: { label: "線を割ったのに、すぐ売らなかった", rule: false },
+  other: { label: "決めていなかった売り", rule: false },
 };
 
 // ── CSV ─────────────────────────────────────────────────────────────────────
@@ -150,25 +162,39 @@ export function readTradeCsv(text) {
 
 // ── 保有・損益 ──────────────────────────────────────────────────────────────
 
+/** その期間（両端を含む）の終値の最高と最安。終値が1つも無ければ null。 */
+export function closeRange(series, from, to = "9999-12-31") {
+  const values = Object.entries(series || {}).filter(([d]) => d >= from && d <= to).map(([, v]) => Number(v)).filter((v) => v > 0);
+  return values.length ? { peak: Math.max(...values), trough: Math.min(...values) } : null;
+}
+
 /**
- * 約定の一覧から口座の状態を出す。平均取得単価は移動平均。税金は引いていない。
+ * 約定の一覧から口座の状態を出す。平均取得単価は移動平均。取引の損益は税引き前。
  * 買いの記録が無い売りは、損益を出さずに problems へ入れる。
+ * closes は {銘柄: {日付: 終値}}。1306 を同じ日に同じ金額だけ買った場合との比較と、途中の最高・最安に使う。
+ * cashMoves は入出金・税金・配当など。入出金（transfer）だけは元手に足し、損益に数えない。
  */
-export function buildLedger(trades, settings, quotes = {}) {
+export function buildLedger(trades, settings, quotes = {}, { closes = {}, cashMoves = [] } = {}) {
+  const bench = closes[BENCH] || {};
+  const benchDays = Object.keys(bench).sort();
+  const benchLast = Number(bench[benchDays.at(-1)]) || null;
   // 同じ日は買いを先に数える（約定の時刻が CSV に無いため）
   const ordered = trades.slice().sort((a, b) =>
     a.trade_date.localeCompare(b.trade_date) || (a.side === b.side ? 0 : a.side === "buy" ? -1 : 1));
   const open = new Map();
   const closed = [];
   const problems = [];
-  let cash = Number(settings.base_capital);
+  const capital = Number(settings.base_capital) + cashMoves.filter((m) => m.kind === "transfer").reduce((sum, m) => sum + Number(m.amount), 0);
+  let cash = Number(settings.base_capital) + cashMoves.reduce((sum, m) => sum + Number(m.amount), 0);
   for (const raw of ordered) {
     const t = { ...raw, qty: Number(raw.qty), price: Number(raw.price), fee: Number(raw.fee || 0) };
-    const pos = open.get(t.ticker) || { ticker: t.ticker, name: t.name, qty: 0, cost: 0, since: t.trade_date };
+    const pos = open.get(t.ticker) || { ticker: t.ticker, name: t.name, qty: 0, cost: 0, units: 0, since: t.trade_date };
     if (t.side === "buy") {
       if (!pos.qty) pos.since = t.trade_date;
       pos.qty += t.qty;
       pos.cost += t.qty * t.price + t.fee;
+      // 1306 の終値が無い日の買いが混ざったら、その銘柄は比べない（null のまま）
+      pos.units = pos.units !== null && bench[t.trade_date] > 0 ? pos.units + (t.qty * t.price + t.fee) / Number(bench[t.trade_date]) : null;
       if (t.name) pos.name = t.name;
       cash -= t.qty * t.price + t.fee;
       open.set(t.ticker, pos);
@@ -182,7 +208,15 @@ export function buildLedger(trades, settings, quotes = {}) {
     const avg = pos.cost / pos.qty;
     const cost = avg * t.qty;
     const pnl = t.qty * t.price - t.fee - cost;
-    closed.push({ ticker: t.ticker, name: t.name || pos.name, qty: t.qty, buy: avg, sell: t.price, since: pos.since, date: t.trade_date, pnl, rate: pnl / cost });
+    const units = pos.units === null ? null : pos.units * (t.qty / pos.qty);
+    const range = closeRange(closes[t.ticker], pos.since, t.trade_date);
+    closed.push({
+      ticker: t.ticker, name: t.name || pos.name, qty: t.qty, buy: avg, sell: t.price, since: pos.since, date: t.trade_date, pnl, rate: pnl / cost,
+      key: t.dedupe_key, exitReason: t.exit_reason || null,
+      benchPnl: units !== null && bench[t.trade_date] > 0 ? units * Number(bench[t.trade_date]) - cost : null,
+      best: range ? range.peak / avg - 1 : null, worst: range ? range.trough / avg - 1 : null,
+    });
+    if (units !== null) pos.units -= units;
     pos.qty -= t.qty;
     pos.cost -= cost;
     if (!pos.qty) open.delete(t.ticker);
@@ -192,12 +226,23 @@ export function buildLedger(trades, settings, quotes = {}) {
     const avg = p.cost / p.qty;
     const close = Number(quote?.close);
     const known = close > 0;
-    return { ...p, avg, close: known ? close : null, value: known ? close * p.qty : p.cost, pnl: known ? close * p.qty - p.cost : null, rate: known ? close / avg - 1 : null, sector: quote?.sector || null };
+    const range = closeRange(closes[p.ticker], p.since);
+    return { ...p, peak: range?.peak ?? null, best: range ? range.peak / avg - 1 : null, worst: range ? range.trough / avg - 1 : null,
+      benchPnl: p.units !== null && benchLast ? p.units * benchLast - p.cost : null, avg, close: known ? close : null, value: known ? close * p.qty : p.cost, pnl: known ? close * p.qty - p.cost : null, rate: known ? close / avg - 1 : null, sector: quote?.sector || null };
   });
   const value = positions.reduce((s, p) => s + p.value, 0);
   const equity = cash + value;
-  const base = Number(settings.base_capital);
-  return { positions, closed, problems, cash, value, equity, change: equity - base, changeRate: equity / base - 1, paused: equity <= base * (1 - settings.pause_pct / 100), stats: tradeStats(closed) };
+  return {
+    positions, closed, problems, cash, value, equity, capital, change: equity - capital, changeRate: equity / capital - 1,
+    paused: equity <= capital * (1 - settings.pause_pct / 100), stats: tradeStats(closed), versus: versusBench([...closed, ...positions]),
+  };
+}
+
+/** 1306 と比べられる取引だけを、両方とも同じ組で合計する。比べられない数も返す。 */
+export function versusBench(items) {
+  const both = items.filter((x) => x.pnl !== null && x.benchPnl !== null);
+  const sum = (key) => both.reduce((s, x) => s + x[key], 0);
+  return { n: both.length, missing: items.length - both.length, mine: sum("pnl"), bench: sum("benchPnl"), diff: sum("pnl") - sum("benchPnl") };
 }
 
 export function tradeStats(closed) {
@@ -205,10 +250,17 @@ export function tradeStats(closed) {
   const wins = closed.filter((c) => c.pnl > 0);
   const losses = closed.filter((c) => c.pnl < 0);
   const mean = (xs) => (xs.length ? xs.reduce((s, x) => s + x, 0) / xs.length : null);
+  const avgWin = mean(wins.map((c) => c.pnl));
+  const avgLoss = mean(losses.map((c) => c.pnl));
+  const payoff = wins.length && losses.length ? avgWin / -avgLoss : null;
+  const group = (rows) => (rows.length ? { n: rows.length, total: rows.reduce((s, c) => s + c.pnl, 0), mean: mean(rows.map((c) => c.pnl)) } : null);
   return {
     n: closed.length, wins: wins.length, winRate: wins.length / closed.length,
     total: closed.reduce((s, c) => s + c.pnl, 0), expectancy: mean(closed.map((c) => c.pnl)),
-    avgWin: mean(wins.map((c) => c.pnl)), avgLoss: mean(losses.map((c) => c.pnl)),
+    avgWin, avgLoss, payoff, needRate: payoff === null ? null : 1 / (1 + payoff),
+    kept: group(closed.filter((c) => EXIT_REASONS[c.exitReason]?.rule === true)),
+    broke: group(closed.filter((c) => EXIT_REASONS[c.exitReason]?.rule === false)),
+    unlabeled: closed.filter((c) => !EXIT_REASONS[c.exitReason]).length,
   };
 }
 
@@ -219,12 +271,29 @@ export function stopPrice(price, stopPct) {
   return Math.ceil(Number((price * (1 - stopPct / 100)).toFixed(6)));
 }
 
+/** その保有に効いている登録。前に持っていた時の古い登録は使わない。 */
+export function planFor(position, plans = {}) {
+  const plan = plans[position.ticker];
+  if (!plan) return null;
+  return plan.updated_at && jstDay(plan.updated_at) < position.since ? null : plan;
+}
+export const jstDay = (stamp) => new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Tokyo" }).format(new Date(stamp));
+
+/**
+ * 売る線。now は今の線（登録が無ければ標準の損切り）。
+ * next は、買ってからの一番高い終値から trail_pct 下げた値。**今の線より上のときだけ**返す（下げる案は出さない）。
+ */
+export function sellLine(position, settings, plans = {}) {
+  const now = Number(planFor(position, plans)?.stop_price) || stopPrice(position.avg, settings.stop_pct);
+  const raised = position.peak ? stopPrice(position.peak, settings.trail_pct) : 0;
+  return { now, next: raised > now ? raised : null };
+}
+
 /** 損失の枠：上限・いま使っている分・残り。損切りの値が未登録の保有は標準の幅で数える。 */
 export function riskBudget(ledger, settings, plans = {}) {
   const limit = ledger.equity * (settings.risk_limit_pct / 100);
   const used = ledger.positions.reduce((sum, p) => {
-    const stop = Number(plans[p.ticker]?.stop_price) || stopPrice(p.avg, settings.stop_pct);
-    return sum + Math.max(0, p.avg - stop) * p.qty;
+    return sum + Math.max(0, p.avg - sellLine(p, settings, plans).now) * p.qty;
   }, 0);
   return { limit, used, left: Math.max(0, limit - used) };
 }

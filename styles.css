@@ -1081,3 +1081,10 @@ button.diverge-row:active { background: rgba(255, 255, 255, .03); }
 .sector-holder { display: flex; flex-direction: column; gap: 10px; }
 .more-row { display: flex; flex-direction: column; min-height: 56px; justify-content: center; padding: 10px 14px; border-bottom: 1px solid var(--border); color: inherit; text-decoration: none; }
 .more-row span { font-size: 12.5px; color: var(--muted); }
+button.chip { min-height: 36px; background: none; font: inherit; font-size: 12.5px; cursor: pointer; }
+.raise { padding: 10px 12px; border-radius: 10px; border: 1px solid rgba(201, 162, 75, .45); display: flex; flex-direction: column; gap: 8px; font-size: 13.5px; }
+.raise p { margin: 0; }
+.check { display: flex; flex-direction: row-reverse; justify-content: flex-end; align-items: center; gap: 10px; min-height: 44px; font-size: 13.5px; }
+.check input { width: 20px; height: 20px; }
+.todo { margin: 0; padding-left: 20px; font-size: 13.5px; line-height: 1.8; }
+.field[hidden] { display: none; }

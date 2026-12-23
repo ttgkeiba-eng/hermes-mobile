@@ -1,6 +1,6 @@
 // node tools/ledger_test.mjs
 import assert from "node:assert/strict";
-import { DEFAULT_SETTINGS as S, buildLedger, decodeCsv, readTradeCsv, riskBudget, sizeTrade, stopPrice } from "../ledger.js";
+import { DEFAULT_SETTINGS as S, buildLedger, decodeCsv, readTradeCsv, riskBudget, sellLine, sizeTrade, stopPrice } from "../ledger.js";
 let n = 0;
 const test = (name, fn) => { fn(); n += 1; console.log("PASS ", name); };
 const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-6, `${a} != ${b}`);
@@ -60,5 +60,44 @@ test("保有があると、残りの枠と現金で決まる", () => {
 test("損切りが買値以上なら出さない", () => {
   const l = buildLedger([], S);
   assert.ok(sizeTrade({ price: 500, stop: 500, ledger: l, budget: riskBudget(l, S) }).blocked);
+});
+const closes = { 1306: { "2026-12-01": 100, "2026-12-02": 110, "2026-12-03": 120 }, 1111: { "2026-11-30": 999, "2026-12-01": 500, "2026-12-02": 700, "2026-12-03": 640 } };
+test("1306 との比較：同じ日・同じ金額。買い増しと一部の売りも分ける", () => {
+  const l = buildLedger([t("2026-12-01", "1111", "buy", 100, 500), t("2026-12-02", "1111", "buy", 100, 550), t("2026-12-03", "1111", "sell", 100, 640)], S, { 1111: { close: 640 } }, { closes });
+  near(l.closed[0].benchPnl, (500 + 500) / 2 * 120 - 52500);
+  near(l.positions[0].benchPnl, 60000 - 52500);
+  near(l.versus.diff, l.versus.mine - 15000); assert.equal(l.versus.n, 2);
+});
+test("1306 の終値が無い日の取引は比べず、数を出す", () => {
+  const l = buildLedger([t("2026-11-01", "1111", "buy", 100, 500), t("2026-12-03", "1111", "sell", 100, 640)], S, {}, { closes });
+  assert.equal(l.closed[0].benchPnl, null); assert.equal(l.versus.missing, 1); near(l.versus.mine, 0);
+});
+test("途中の最高・最安は、買った日から売った日までの終値だけ", () => {
+  const l = buildLedger([t("2026-12-01", "1111", "buy", 100, 560), t("2026-12-02", "1111", "sell", 100, 650)], S, {}, { closes });
+  near(l.closed[0].best, 700 / 560 - 1); near(l.closed[0].worst, 500 / 560 - 1);
+});
+const line = (plans, trail = 10) => { const l = buildLedger([t("2026-12-01", "1111", "buy", 100, 500)], S, {}, { closes }); return sellLine(l.positions[0], { ...S, trail_pct: trail }, plans); };
+test("売る線は上げる案だけを出す", () => {
+  assert.deepEqual(line({}), { now: 460, next: 630 });
+  assert.deepEqual(line({ 1111: { stop_price: 640 } }), { now: 640, next: null });
+  assert.deepEqual(line({}, 40), { now: 460, next: null });
+});
+test("前に持っていた時の古い登録は使わない（日本時間の日付で見る）", () => {
+  assert.equal(line({ 1111: { stop_price: 300, updated_at: "2026-11-30T14:59:00Z" } }).now, 460);
+  assert.equal(line({ 1111: { stop_price: 470, updated_at: "2026-11-30T15:00:00Z" } }).now, 470);
+});
+test("線が買値より上なら、損失の枠を使わない（次の銘柄を買える）", () => {
+  const l = buildLedger([t("2026-12-01", "1111", "buy", 100, 500)], S, {}, { closes });
+  near(riskBudget(l, S, { 1111: { stop_price: 630 } }).used, 0); near(riskBudget(l, S).used, 4000);
+});
+test("損小利大：勝率4割でも、勝ちが負けの2倍ならプラス", () => {
+  const pairs = [600, 600, 450, 450, 450].flatMap((sell, i) => [t(`2026-12-0${i + 1}`, `111${i}`, "buy", 100, 500), { ...t(`2026-12-0${i + 1}`, `111${i}`, "sell", 100, sell), exit_reason: ["trail", "early", "stop", "late", null][i] }]);
+  const s = buildLedger(pairs, S).stats;
+  near(s.payoff, 2); near(s.needRate, 1 / 3); near(s.total, 5000);
+  assert.equal(s.kept.n, 2); near(s.kept.total, 5000); assert.equal(s.broke.n, 2); near(s.broke.total, 5000); assert.equal(s.unlabeled, 1);
+});
+test("入出金は損益に数えず、税金と配当は数える", () => {
+  const l = buildLedger([], S, {}, { cashMoves: [{ kind: "transfer", amount: 40000 }, { kind: "tax", amount: -2000 }, { kind: "dividend", amount: 500 }] });
+  near(l.cash, 198500); near(l.change, -1500); near(l.capital, 200000);
 });
 console.log(`${n} 件 すべて PASS`);

@@ -186,17 +186,25 @@ const CONTEXT = {
 };
 const trade = (trade_date, stock, side, price, qty = 100) => ({ trade_date, ticker: stock.ticker, name: stock.name, side, qty, price, fee: 0, source: "csv", dedupe_key: [trade_date, stock.ticker, side, qty, price, 1].join("|") });
 const [A, B, C, D, HELD] = STOCKS.slice(60, 65);
-CONTEXT_STOCKS[HELD.ticker].close = 662;
+CONTEXT_STOCKS[HELD.ticker].close = 748;
 export const TABLES = {
-  account_settings: [{ base_capital: 160000, risk_limit_pct: 8, stop_pct: 8, pause_pct: 20 }],
+  account_settings: [{ base_capital: 160000, risk_limit_pct: 8, stop_pct: 8, trail_pct: 10, pause_pct: 20 }],
   account_trades: [
-    trade("2026-11-04", A, "buy", 720), trade("2026-11-13", A, "sell", 781), trade("2026-11-10", B, "buy", 540), trade("2026-11-18", B, "sell", 497),
-    trade("2026-11-24", C, "buy", 455), trade("2026-12-08", C, "sell", 498), trade("2026-12-02", D, "buy", 688), trade("2026-12-11", D, "sell", 633),
+    trade("2026-11-04", A, "buy", 720), { ...trade("2026-11-13", A, "sell", 781), exit_reason: "early" }, trade("2026-11-10", B, "buy", 540), { ...trade("2026-11-18", B, "sell", 497), exit_reason: "stop" },
+    trade("2026-11-24", C, "buy", 455), { ...trade("2026-12-08", C, "sell", 498), exit_reason: "trail" }, trade("2026-12-02", D, "buy", 688), trade("2026-12-11", D, "sell", 633),
     trade("2026-12-15", HELD, "buy", 640),
   ],
-  account_plans: [{ ticker: HELD.ticker, stop_price: 589, review_date: "2027-01-05", reason: "業績の伸びに対して割安（見本）" }],
+  account_plans: [{ ticker: HELD.ticker, stop_price: 589, updated_at: "2026-12-15T10:00:00Z", review_date: "2027-01-05", reason: "業績の伸びに対して割安（見本）" }],
 };
-const CONFLICT = { account_settings: () => "me", account_trades: (r) => r.dedupe_key, account_plans: (r) => r.ticker };
+TABLES.account_cash = [];
+// 終値の列（作り物）。約定の値段を通るように、日ごとにまっすぐ結んで少し揺らす
+const weekdays = (from, to) => { const out = []; for (let d = new Date(`${from}T00:00:00Z`); d.toISOString().slice(0, 10) <= to; d.setUTCDate(d.getUTCDate() + 1)) if (d.getUTCDay() % 6) out.push(d.toISOString().slice(0, 10)); return out; };
+const path = (ticker, from, to, a, b, bump) => { const days = weekdays(from, to); return days.map((run_date, i) => { const x = i / (days.length - 1); return { ticker, run_date, close: Math.round(a + (b - a) * x + a * bump * Math.sin(Math.PI * x)) }; }); };
+TABLES.daily_closes = [
+  ...path("1306", "2026-11-04", "2026-12-22", 4100, 4000, 0.02), ...path(A.ticker, "2026-11-04", "2026-11-30", 720, 860, 0.05), ...path(B.ticker, "2026-11-10", "2026-11-18", 540, 497, 0.02),
+  ...path(C.ticker, "2026-11-24", "2026-12-08", 455, 498, 0.12), ...path(D.ticker, "2026-12-02", "2026-12-11", 688, 633, 0.01), ...path(HELD.ticker, "2026-12-15", "2026-12-22", 645, 748, 0.02),
+];
+const CONFLICT = { account_cash: (r) => r, account_settings: () => "me", account_trades: (r) => r.dedupe_key, account_plans: (r) => r.ticker };
 /** 口座の表への書き込み（見本のメモリの中だけ）。 */
 export function write(table, rows, ignore) {
   if (!TABLES[table]) return false;
@@ -207,6 +215,13 @@ export function write(table, rows, ignore) {
     else if (!ignore) TABLES[table][at] = { ...TABLES[table][at], ...row };
   }
   return true;
+}
+
+/** 1行の一部だけを書き換える（PATCH の写し）。 */
+export function patch(table, dedupeKey, values) {
+  const row = TABLES[table]?.find((r) => r.dedupe_key === dedupeKey);
+  if (row) Object.assign(row, values);
+  return Boolean(row);
 }
 
 // ── PostgREST のクエリを最低限だけ読む ─────────────────────────────────────
@@ -259,6 +274,12 @@ function weeklyCandidates() {
 }
 
 export function answer(table, url) {
+  if (table === "daily_closes") {
+    const tickers = inValues(url, "ticker");
+    const from = param(url, "run_date").slice(4);
+    const offset = Number(param(url, "offset") || 0);
+    return TABLES.daily_closes.filter((r) => tickers.includes(r.ticker) && r.run_date >= from).slice(offset, offset + Number(param(url, "limit")));
+  }
   if (table === "daily_context") return [{ run_date: DATES[0], payload: CONTEXT }];
   if (TABLES[table]) return TABLES[table].slice().sort((a, b) => (a.trade_date || "").localeCompare(b.trade_date || ""));
   if (table === "screening_results") {

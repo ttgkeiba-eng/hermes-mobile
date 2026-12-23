@@ -48,8 +48,8 @@ hermes-mobile/
 | `#/market` | 相場 | 地合いの段階・指標・値上がり／値下がり・業種の強さ・予定 |
 | `#/more` | その他 | 下の表の画面への入口（以前のホームは `#/ranking`） |
 
-読み書きする表は `account_settings` / `account_trades` / `account_plans`（本人の行だけ）と、
-読むだけの `daily_context`。**このリポジトリは公開なので、口座の CSV や実際の数字を絶対に入れない。**
+読み書きする表は `account_settings` / `account_trades` / `account_plans` / `account_cash`（本人の行だけ）と、
+読むだけの `daily_context` / `daily_closes`（終値。1306 を含む）。**このリポジトリは公開なので、口座の CSV や実際の数字を絶対に入れない。**
 
 ### 画面（Phase D）
 
