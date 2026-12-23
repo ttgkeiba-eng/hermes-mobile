@@ -103,7 +103,8 @@ test("入出金は損益に数えず、税金と配当は数える", () => {
 const H = (...stages) => stages.map((stage, i) => ({ date: `2026-12-0${i + 1}`, stage }));
 test("地合い：持っている間に悪くなった日だけを知らせ、確認後と、戻った後は出さない", () => {
   assert.deepEqual(stageWorsened(H(0, 0, 1), "2026-12-01"), { date: "2026-12-03", from: 0, to: 1 });
-  assert.equal(stageWorsened(H(0, 0, 1), "2026-12-03"), null); // 悪い段階と知って買った
+  assert.deepEqual(stageWorsened(H(0, 0, 1), "2026-12-03"), { date: "2026-12-03", from: 0, to: 1 }); // 買った日の夜に悪くなった
+  assert.equal(stageWorsened(H(0, 1, 1), "2026-12-03"), null); // 悪い段階と知って買った
   assert.equal(stageWorsened(H(0, 0, 1), "2026-12-01", "2026-12-03"), null);
   assert.deepEqual(stageWorsened(H(0, 1, 2), "2026-12-01", "2026-12-02"), { date: "2026-12-03", from: 1, to: 2 });
   assert.equal(stageWorsened(H(0, 1, 0), "2026-12-01"), null);

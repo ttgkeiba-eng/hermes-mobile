@@ -297,12 +297,12 @@ export function sellLine(position, settings, plans = {}) {
 
 /**
  * 持っている間に、地合いの段階が悪くなった一番新しい日。確認済み（ack の日まで）なら null。
- * history は [{date, stage}]。買った日の段階を起点に、数字が増えた日だけを見る。
+ * history は [{date, stage}]。買う時に分かっていたのは前の取引日の段階なので、それを起点に、買った日から後で数字が増えた日を見る。
  */
 export function stageWorsened(history, since, ack = null) {
-  const days = (history || []).filter((h) => h.stage !== null && h.stage !== undefined && h.date >= since).map((h) => ({ date: h.date, stage: Number(h.stage) })).sort((a, b) => a.date.localeCompare(b.date));
+  const days = (history || []).filter((h) => h.stage !== null && h.stage !== undefined).map((h) => ({ date: h.date, stage: Number(h.stage) })).sort((a, b) => a.date.localeCompare(b.date));
   let hit = null;
-  for (let i = 1; i < days.length; i += 1) if (days[i].stage > days[i - 1].stage) hit = { date: days[i].date, from: days[i - 1].stage, to: days[i].stage };
+  for (let i = 1; i < days.length; i += 1) if (days[i].date >= since && days[i].stage > days[i - 1].stage) hit = { date: days[i].date, from: days[i - 1].stage, to: days[i].stage };
   // そのあと元の段階まで戻っていれば、もう知らせない
   if (!hit || days.at(-1).stage <= hit.from || (ack && ack >= hit.date)) return null;
   return hit;

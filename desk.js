@@ -106,7 +106,7 @@ async function loadStages(trades) {
   if (!trades.length) return [];
   const rows = [];
   for (let offset = 0; ; offset += PAGE) {
-    const page = await select(`daily_context?select=run_date,stage:payload->regime->stage&run_date=gte.${trades[0].trade_date}&order=run_date.asc&limit=${PAGE}&offset=${offset}`);
+    const page = await select(`daily_context?select=run_date,stage:payload->regime->stage&run_date=gte.${addDays(trades[0].trade_date, -14)}&order=run_date.asc&limit=${PAGE}&offset=${offset}`);
     rows.push(...page.map((x) => ({ date: x.run_date, stage: x.stage })));
     if (page.length < PAGE) return rows;
   }
