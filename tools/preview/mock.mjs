@@ -39,7 +39,7 @@ function sessions(endIso, n) {
   }
   return out;
 }
-export const DATES = sessions("2026-10-26", 70); // [0] が最新
+export const DATES = sessions("2026-12-23", 70); // [0] が最新
 
 const STOCKS = Array.from({ length: 347 }, (_, i) => {
   const code = String(1300 + Math.floor(rand() * 8600)).padStart(4, "0");
@@ -162,6 +162,53 @@ const CHAT = [
   },
 ];
 
+// ── 相場と口座（売買の画面）。数字はすべて作り物 ─────────────────────────
+
+const round = (v, d = 4) => Number(v.toFixed(d));
+const TREND = new Map(SECTORS.map((k) => [k, gauss() * 0.03]));
+const CONTEXT_STOCKS = Object.fromEntries(STOCKS.map((s, i) => [s.ticker, {
+  name: s.name, sector: s.sector, close: Math.round(260 + rand() ** 1.5 * 1700),
+  chg1: round(gauss() * 0.014), chg5: round(gauss() * 0.03 + TREND.get(s.sector) / 3), chg20: round(gauss() * 0.06 + TREND.get(s.sector)),
+  sigma20: round(0.012 + rand() ** 3 * 0.05), earnings: i % 9 === 0 ? "1月下旬の見込み" : null,
+}]));
+const all = Object.values(CONTEXT_STOCKS);
+const avg = (rows, k) => round(rows.reduce((t, r) => t + r[k], 0) / rows.length);
+const CONTEXT = {
+  regime: { stage: 1, vs_sma200: 0.012, drawdown60: -0.058, past: [
+    { label: "見本の期間A", mean: 0.007, win_rate: 0.5, p5: -0.14 }, { label: "見本の期間B", mean: 0.012, win_rate: 0.52, p5: -0.15 }] },
+  indices: [
+    { label: "TOPIX連動（1306）", value: "400.0", chg1: 0.004, chg20: -0.021 }, { label: "日経平均", value: "50,000", chg1: 0.006, chg20: -0.018 },
+    { label: "ドル円", value: "150.0", chg1: -0.002, chg20: 0.011 }, { label: "米国 S&P500", value: "7,000", chg1: 0.003, chg20: 0.009 }],
+  breadth: { up: all.filter((s) => s.chg1 > 0).length, down: all.filter((s) => s.chg1 < 0).length, flat: all.filter((s) => s.chg1 === 0).length, above25: 0.46 },
+  sectors: SECTORS.map((key) => { const rows = all.filter((s) => s.sector === key); return { key, n: rows.length, chg1: avg(rows, "chg1"), chg5: avg(rows, "chg5"), chg20: avg(rows, "chg20") }; }),
+  events: [{ date: "2026-12-30", label: "大納会（見本）" }, { date: "2027-01-04", label: "大発会（見本）" }],
+  stocks: CONTEXT_STOCKS,
+};
+const trade = (trade_date, stock, side, price, qty = 100) => ({ trade_date, ticker: stock.ticker, name: stock.name, side, qty, price, fee: 0, source: "csv", dedupe_key: [trade_date, stock.ticker, side, qty, price, 1].join("|") });
+const [A, B, C, D, HELD] = STOCKS.slice(60, 65);
+CONTEXT_STOCKS[HELD.ticker].close = 662;
+export const TABLES = {
+  account_settings: [{ base_capital: 160000, risk_limit_pct: 8, stop_pct: 8, pause_pct: 20 }],
+  account_trades: [
+    trade("2026-11-04", A, "buy", 720), trade("2026-11-13", A, "sell", 781), trade("2026-11-10", B, "buy", 540), trade("2026-11-18", B, "sell", 497),
+    trade("2026-11-24", C, "buy", 455), trade("2026-12-08", C, "sell", 498), trade("2026-12-02", D, "buy", 688), trade("2026-12-11", D, "sell", 633),
+    trade("2026-12-15", HELD, "buy", 640),
+  ],
+  account_plans: [{ ticker: HELD.ticker, stop_price: 589, review_date: "2027-01-05", reason: "業績の伸びに対して割安（見本）" }],
+};
+const CONFLICT = { account_settings: () => "me", account_trades: (r) => r.dedupe_key, account_plans: (r) => r.ticker };
+/** 口座の表への書き込み（見本のメモリの中だけ）。 */
+export function write(table, rows, ignore) {
+  if (!TABLES[table]) return false;
+  const key = CONFLICT[table];
+  for (const row of rows) {
+    const at = TABLES[table].findIndex((r) => key(r) === key(row));
+    if (at < 0) TABLES[table].push(row);
+    else if (!ignore) TABLES[table][at] = { ...TABLES[table][at], ...row };
+  }
+  return true;
+}
+
 // ── PostgREST のクエリを最低限だけ読む ─────────────────────────────────────
 
 function param(url, key) {
@@ -212,6 +259,8 @@ function weeklyCandidates() {
 }
 
 export function answer(table, url) {
+  if (table === "daily_context") return [{ run_date: DATES[0], payload: CONTEXT }];
+  if (TABLES[table]) return TABLES[table].slice().sort((a, b) => (a.trade_date || "").localeCompare(b.trade_date || ""));
   if (table === "screening_results") {
     const select = param(url, "select");
     const limit = Number(param(url, "limit") || 0);

@@ -151,14 +151,23 @@ async function shot(page, name, { full = true } = {}) {
   check("見えている画面は 1 つだけ", visibleViews.length === 1, visibleViews.join(","));
   const remembered = await page.evaluate(() => localStorage.getItem("hermes.email"));
   check("メールアドレスを覚える", remembered === "kawamura@example.com", remembered);
+  // 最初の画面は口座。以前のホームは「その他 → 今日の採点」に移った
+  for (const name of ["account", "picks", "market", "more"]) {
+    await page.locator(`[data-tab=${name}]`).click();
+    await page.locator(`#view-${name} > *`).first().waitFor();
+    await page.waitForTimeout(200);
+    await page.screenshot({ path: path.join(OUT, `desk-${name}.png`), fullPage: true });
+  }
+  await page.evaluate(() => { location.hash = "#/ranking"; });
+  await page.locator("#view-home .hero").waitFor();
   await context.close();
 }
 
 // ── 2. 各画面 ──
 {
   const { page, context, errors } = await newPage({ session: fresh });
-  await page.goto(BASE);
-  await page.waitForSelector(".hero");
+  await page.goto(`${BASE}#/ranking`);
+  await page.waitForSelector("#view-home .hero");
   await shot(page, "02_home_top", { full: false });
   await shot(page, "03_home_full");
 

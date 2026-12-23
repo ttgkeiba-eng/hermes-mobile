@@ -326,7 +326,7 @@ const goStock = (ticker) => () => {
   location.hash = `#/s/${encodeURIComponent(ticker)}`;
 };
 
-function sectorLabel(sector) {
+export function sectorLabel(sector) {
   return sector ? SECTOR_LABELS[sector] || sector : "";
 }
 

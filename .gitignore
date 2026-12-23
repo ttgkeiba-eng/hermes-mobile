@@ -14,3 +14,7 @@ dist/
 .env
 .env.*
 *.pem
+
+# 口座のファイルを間違って公開しない
+*.csv
+preview-out/

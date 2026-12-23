@@ -1,0 +1,248 @@
+// Hermes Mobile / 口座の計算（画面を持たない純粋な関数だけ）
+//
+//   - 松井証券の取引履歴 CSV を読む（端末の中だけで読む。ファイルは送らない）
+//   - 約定の一覧から、保有・確定損益・現金・成績を出す
+//   - 買える株数と、損切りになったときの損失額を出す
+//
+// 読めなかった行を黙って捨てない。理由つきで必ず返す（silent failure 禁止）。
+// CSV の見出しは決め打ちせず、別名の表で探す（証券会社側の変更に気づけるようにする）。
+
+export const LOT = 100;
+export const HIGH_SIGMA = 0.05; // 1日 5% 超は往復コストが数% になりやすい（P6）
+export const DEFAULT_SETTINGS = {
+  base_capital: 160000, // 記録を始めたときの資金
+  risk_limit_pct: 8, // 持っている株が全部損切りになったときの損失の上限（資金比 %）
+  stop_pct: 8, // 1銘柄の損切り幅の標準（買値比 %）
+  pause_pct: 20, // 資金がここまで減ったら新しく買わない（%）
+};
+
+// ── CSV ─────────────────────────────────────────────────────────────────────
+
+/** UTF-8 として読めなければ Shift_JIS として読む。 */
+export function decodeCsv(buffer) {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(buffer).replace(/^\uFEFF/, "");
+  } catch {
+    return new TextDecoder("shift_jis").decode(buffer);
+  }
+}
+
+export function parseCsv(text) {
+  const rows = [];
+  let row = [];
+  let cell = "";
+  let quoted = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i];
+    if (quoted) {
+      if (c === '"' && text[i + 1] === '"') { cell += '"'; i += 1; }
+      else if (c === '"') quoted = false;
+      else cell += c;
+    } else if (c === '"') quoted = true;
+    else if (c === ",") { row.push(cell); cell = ""; }
+    else if (c === "\n" || c === "\r") {
+      if (c === "\r" && text[i + 1] === "\n") i += 1;
+      row.push(cell); cell = "";
+      if (row.some((v) => v.trim())) rows.push(row);
+      row = [];
+    } else cell += c;
+  }
+  row.push(cell);
+  if (row.some((v) => v.trim())) rows.push(row);
+  return rows;
+}
+
+const COLUMNS = {
+  date: ["約定日", "取引日", "約定日時"],
+  settle: ["受渡日"],
+  code: ["銘柄コード", "コード", "証券コード"],
+  name: ["銘柄名", "銘柄"],
+  side: ["取引区分", "売買区分", "売買", "取引種類", "取引", "取引種別"],
+  qty: ["約定数量", "約定株数", "株数", "数量"],
+  price: ["約定単価", "約定価格", "約定値段", "単価"],
+  fee: ["手数料", "手数料等", "手数料(税込)"],
+};
+const REQUIRED = { date: "約定日", code: "銘柄コード", side: "売買", qty: "株数", price: "約定単価" };
+
+const clean = (v) => String(v ?? "").normalize("NFKC").trim();
+const toNumber = (v) => {
+  const s = clean(v).replace(/[,円株¥\s]/g, "");
+  return s === "" || !/^-?\d+(\.\d+)?$/.test(s) ? NaN : Number(s);
+};
+function toDate(v) {
+  const m = clean(v).match(/^(\d{4})[/\-.年](\d{1,2})[/\-.月](\d{1,2})/) || clean(v).match(/^(\d{4})(\d{2})(\d{2})$/);
+  if (!m) return null;
+  const iso = `${m[1]}-${m[2].padStart(2, "0")}-${m[3].padStart(2, "0")}`;
+  const d = new Date(`${iso}T00:00:00Z`);
+  return Number.isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== iso ? null : iso;
+}
+
+function findHeader(rows) {
+  let best = null;
+  rows.slice(0, 30).forEach((row, index) => {
+    const cells = row.map((c) => clean(c).replace(/\s/g, ""));
+    const map = {};
+    for (const [key, names] of Object.entries(COLUMNS)) {
+      for (const name of names) {
+        const at = cells.indexOf(name.normalize("NFKC"));
+        if (at >= 0) { map[key] = at; break; }
+      }
+    }
+    const hits = Object.keys(map).length;
+    if (hits >= 3 && (!best || hits > best.hits)) best = { index, map, hits, cells };
+  });
+  return best;
+}
+
+/** 同じ日の同じ約定を二度入れないための鍵。同じ内容が複数あれば番号で分ける。 */
+export function withKeys(trades) {
+  const seen = new Map();
+  return trades.map((t) => {
+    const base = [t.trade_date, t.ticker, t.side, t.qty, Number(t.price)].join("|");
+    const n = (seen.get(base) || 0) + 1;
+    seen.set(base, n);
+    return { ...t, dedupe_key: `${base}|${n}` };
+  });
+}
+
+/** @returns {{trades: object[], skipped: {line:number, reason:string, text:string}[], error: string|null}} */
+export function readTradeCsv(text) {
+  const rows = parseCsv(text);
+  const header = findHeader(rows);
+  if (!header) return { trades: [], skipped: [], error: "見出しの行が見つかりません。松井証券の「取引履歴」の CSV か確かめてください。" };
+  const missing = Object.keys(REQUIRED).filter((k) => header.map[k] === undefined);
+  if (missing.length) {
+    return { trades: [], skipped: [], error: `必要な列が見つかりません（${missing.map((k) => REQUIRED[k]).join("・")}）。見出し: ${header.cells.join(" / ")}` };
+  }
+  const get = (row, key) => (header.map[key] === undefined ? "" : row[header.map[key]]);
+  const trades = [];
+  const skipped = [];
+  rows.slice(header.index + 1).forEach((row, i) => {
+    const skip = (reason) => skipped.push({ line: header.index + 2 + i, reason, text: row.map(clean).filter(Boolean).slice(0, 5).join(" ") });
+    const side = clean(get(row, "side"));
+    if (/信用|返済|新規|建/.test(side)) return skip("信用取引は未対応");
+    const buy = /買/.test(side);
+    const sell = /売/.test(side);
+    if (buy === sell) return skip(`売買の区分ではない（${side || "空"}）`);
+    const trade = {
+      trade_date: toDate(get(row, "date")),
+      ticker: clean(get(row, "code")).toUpperCase(),
+      name: clean(get(row, "name")),
+      side: buy ? "buy" : "sell",
+      qty: toNumber(get(row, "qty")),
+      price: toNumber(get(row, "price")),
+      fee: 0,
+    };
+    if (!trade.trade_date) return skip("約定日を読めない");
+    if (!/^[0-9][0-9A-Z]{3}$/.test(trade.ticker)) return skip(`銘柄コードを読めない（${trade.ticker || "空"}）`);
+    if (!(trade.qty > 0)) return skip("株数を読めない");
+    if (!(trade.price > 0)) return skip("約定単価を読めない");
+    const fee = clean(get(row, "fee"));
+    if (fee && fee !== "-" && fee !== "--") {
+      trade.fee = toNumber(fee);
+      if (!Number.isFinite(trade.fee)) return skip("手数料を読めない");
+    }
+    trades.push(trade);
+    return undefined;
+  });
+  return { trades: withKeys(trades), skipped, error: null };
+}
+
+// ── 保有・損益 ──────────────────────────────────────────────────────────────
+
+/**
+ * 約定の一覧から口座の状態を出す。平均取得単価は移動平均。税金は引いていない。
+ * 買いの記録が無い売りは、損益を出さずに problems へ入れる。
+ */
+export function buildLedger(trades, settings, quotes = {}) {
+  // 同じ日は買いを先に数える（約定の時刻が CSV に無いため）
+  const ordered = trades.slice().sort((a, b) =>
+    a.trade_date.localeCompare(b.trade_date) || (a.side === b.side ? 0 : a.side === "buy" ? -1 : 1));
+  const open = new Map();
+  const closed = [];
+  const problems = [];
+  let cash = Number(settings.base_capital);
+  for (const raw of ordered) {
+    const t = { ...raw, qty: Number(raw.qty), price: Number(raw.price), fee: Number(raw.fee || 0) };
+    const pos = open.get(t.ticker) || { ticker: t.ticker, name: t.name, qty: 0, cost: 0, since: t.trade_date };
+    if (t.side === "buy") {
+      if (!pos.qty) pos.since = t.trade_date;
+      pos.qty += t.qty;
+      pos.cost += t.qty * t.price + t.fee;
+      if (t.name) pos.name = t.name;
+      cash -= t.qty * t.price + t.fee;
+      open.set(t.ticker, pos);
+      continue;
+    }
+    if (pos.qty < t.qty) {
+      problems.push(`${t.trade_date} ${t.ticker} の売り ${t.qty}株は、買いの記録が足りません。成績と現金に入れていません。`);
+      continue;
+    }
+    cash += t.qty * t.price - t.fee;
+    const avg = pos.cost / pos.qty;
+    const cost = avg * t.qty;
+    const pnl = t.qty * t.price - t.fee - cost;
+    closed.push({ ticker: t.ticker, name: t.name || pos.name, qty: t.qty, buy: avg, sell: t.price, since: pos.since, date: t.trade_date, pnl, rate: pnl / cost });
+    pos.qty -= t.qty;
+    pos.cost -= cost;
+    if (!pos.qty) open.delete(t.ticker);
+  }
+  const positions = [...open.values()].map((p) => {
+    const quote = quotes[p.ticker];
+    const avg = p.cost / p.qty;
+    const close = Number(quote?.close);
+    const known = close > 0;
+    return { ...p, avg, close: known ? close : null, value: known ? close * p.qty : p.cost, pnl: known ? close * p.qty - p.cost : null, rate: known ? close / avg - 1 : null, sector: quote?.sector || null };
+  });
+  const value = positions.reduce((s, p) => s + p.value, 0);
+  const equity = cash + value;
+  const base = Number(settings.base_capital);
+  return { positions, closed, problems, cash, value, equity, change: equity - base, changeRate: equity / base - 1, paused: equity <= base * (1 - settings.pause_pct / 100), stats: tradeStats(closed) };
+}
+
+export function tradeStats(closed) {
+  if (!closed.length) return null;
+  const wins = closed.filter((c) => c.pnl > 0);
+  const losses = closed.filter((c) => c.pnl < 0);
+  const mean = (xs) => (xs.length ? xs.reduce((s, x) => s + x, 0) / xs.length : null);
+  return {
+    n: closed.length, wins: wins.length, winRate: wins.length / closed.length,
+    total: closed.reduce((s, c) => s + c.pnl, 0), expectancy: mean(closed.map((c) => c.pnl)),
+    avgWin: mean(wins.map((c) => c.pnl)), avgLoss: mean(losses.map((c) => c.pnl)),
+  };
+}
+
+// ── 損失の枠と、買える量 ────────────────────────────────────────────────────
+
+/** 損切りの値。買値から stopPct% 下を、円の単位に切り上げる（損失が枠を超えない側）。 */
+export function stopPrice(price, stopPct) {
+  return Math.ceil(Number((price * (1 - stopPct / 100)).toFixed(6)));
+}
+
+/** 損失の枠：上限・いま使っている分・残り。損切りの値が未登録の保有は標準の幅で数える。 */
+export function riskBudget(ledger, settings, plans = {}) {
+  const limit = ledger.equity * (settings.risk_limit_pct / 100);
+  const used = ledger.positions.reduce((sum, p) => {
+    const stop = Number(plans[p.ticker]?.stop_price) || stopPrice(p.avg, settings.stop_pct);
+    return sum + Math.max(0, p.avg - stop) * p.qty;
+  }, 0);
+  return { limit, used, left: Math.max(0, limit - used) };
+}
+
+/**
+ * 1銘柄の売買の案。mode が split なら損失の枠を2銘柄で分ける。
+ * lots が 0 のとき blocked に理由が入る。
+ */
+export function sizeTrade({ price, stop, ledger, budget, mode = "split" }) {
+  const per = price - stop;
+  if (!(price > 0) || !(stop > 0) || !(per > 0)) return { shares: 0, blocked: "損切りの値は、買値より下にしてください。" };
+  const cap = mode === "split" ? Math.min(budget.left, budget.limit / 2) : budget.left;
+  const byCash = Math.floor((ledger.cash + 1e-6) / (price * LOT));
+  const byRisk = Math.floor((cap + 1e-6) / (per * LOT));
+  const lots = Math.max(0, Math.min(byCash, byRisk));
+  const base = { shares: lots * LOT, amount: lots * LOT * price, loss: lots * LOT * per, lotAmount: price * LOT, lotLoss: per * LOT, cap };
+  if (ledger.paused) return { ...base, shares: 0, amount: 0, loss: 0, blocked: "一時停止の線まで減っています。新しく買わずに振り返る決まりです。" };
+  if (lots) return { ...base, blocked: null };
+  if (!byCash) return { ...base, blocked: "現金が足りません。" };
+  return { ...base, blocked: "100株でも、損失の枠を超えます。" };
+}

@@ -34,9 +34,11 @@ import {
   renderDetail,
   renderHome,
   renderWeekly,
+  sectorLabel,
   skeleton,
 } from "./dashboard.js";
 import { loadBacklog, renderChat } from "./chat.js";
+import { loadDesk, renderAccount, renderMarket, renderMore, renderPicks, renderPlan } from "./desk.js";
 
 // ── DOM ─────────────────────────────────────────────────────────────────────
 
@@ -52,10 +54,12 @@ const refreshButton = $("refresh-button");
 const tabbar = $("tabbar");
 const headSub = $("head-sub");
 
-const VIEWS = ["login", "home", "all", "detail", "article", "weekly", "chat", "settings"];
+const VIEWS = ["account", "picks", "market", "more", "plan", "login", "home", "all", "detail", "article", "weekly", "chat", "settings"];
 
 // 取得済みの一覧。全銘柄・詳細から使い回すのでここに持つ（再取得を避ける）。
 let overview = null;
+// 口座と相場。記録を足したら捨てて取り直す。
+let desk = null;
 
 const isStandalone = () =>
   window.matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
@@ -72,7 +76,10 @@ function setBusy(busy) {
 }
 
 /** 今どのタブの画面か。詳細は来た元（銘柄）に、設定はどれにも当てない。 */
-const TAB_OF = { home: "home", all: "all", detail: "all", article: "article", weekly: "weekly", chat: "chat" };
+const TAB_OF = {
+  account: "account", picks: "picks", plan: "picks", market: "market",
+  more: "more", home: "more", all: "more", article: "more", weekly: "more", chat: "more",
+};
 
 function showView(name, { keepScroll = false } = {}) {
   for (const view of VIEWS) $(`view-${view}`).hidden = view !== name;
@@ -284,7 +291,12 @@ async function refreshPushState() {
 // リロード時に 404 になる（/all という実ファイルは無い）。ハッシュなら常に
 // index.html が返り、戻る／進むも端末の標準操作がそのまま効く。
 //
-//   #/              ホーム
+//   #/ , #/account  口座（最初の画面）
+//   #/picks         いまの資金で買える候補
+//   #/plan/<code>   注文の準備（株数・損切り・松井証券に入れる内容）
+//   #/market        相場（地合い・指標・業種）
+//   #/more          その他の画面への一覧
+//   #/ranking       今日の採点（以前のホーム）
 //   #/all           全銘柄
 //   #/s/<code>      銘柄詳細
 //   #/article       最新の note 記事
@@ -297,7 +309,10 @@ async function refreshPushState() {
 function parseRoute() {
   const hash = location.hash.replace(/^#/, "");
   const parts = hash.split("/").filter(Boolean);
-  if (!parts.length) return { name: "home" };
+  if (!parts.length) return { name: "account" };
+  if (["account", "picks", "market", "more"].includes(parts[0])) return { name: parts[0] };
+  if (parts[0] === "ranking") return { name: "home" };
+  if (parts[0] === "plan" && parts[1]) return { name: "plan", ticker: decodeURIComponent(parts[1]) };
   if (parts[0] === "all") return { name: "all" };
   if (parts[0] === "weekly") return { name: "weekly" };
   if (parts[0] === "chat") return { name: "chat", ticker: parts[1] ? decodeURIComponent(parts[1]) : null };
@@ -318,6 +333,13 @@ async function ensureOverview({ force = false } = {}) {
   overview = await loadOverview();
   showFetchedAt(overview.fetchedAt);
   return overview;
+}
+
+/** 口座と相場を持っていなければ取りに行く。 */
+async function ensureDesk({ force = false } = {}) {
+  if (desk && !force) return desk;
+  desk = await loadDesk();
+  return desk;
 }
 
 /** 前の route() がまだ読み込み中に次が来たら、前の結果は描かない。 */
@@ -341,6 +363,33 @@ async function route({ force = false } = {}) {
     showView("settings");
     $("user-email").textContent = getSession().email || "(不明)";
     await refreshPushState();
+    return;
+  }
+
+  if (target.name === "more") {
+    showView("more");
+    renderMore($("view-more"));
+    return;
+  }
+
+  if (["account", "picks", "market", "plan"].includes(target.name)) {
+    showView(target.name);
+    const body = target.name === "plan" ? $("plan-body") : $(`view-${target.name}`);
+    const reload = async () => {
+      desk = null;
+      await route();
+    };
+    await paint(body, "list", async () => {
+      const [state, data] = await Promise.all([
+        ensureDesk({ force }),
+        target.name === "account" ? null : ensureOverview({ force }),
+      ]);
+      if (stale()) return;
+      if (target.name === "account") renderAccount(body, state, reload);
+      else if (target.name === "picks") renderPicks(body, state, data, sectorLabel);
+      else if (target.name === "market") renderMarket(body, state, data, sectorLabel);
+      else renderPlan(body, state, data.rows.find((r) => r.ticker === target.ticker), target.ticker, sectorLabel, reload);
+    }, `${target.name}:${target.ticker || ""}`);
     return;
   }
 
@@ -417,6 +466,7 @@ async function refresh() {
   refreshButton.classList.add("spinning");
   try {
     overview = null;
+  desk = null;
     await route({ force: true });
   } finally {
     refreshButton.classList.remove("spinning");
@@ -459,6 +509,7 @@ $("login-form").addEventListener("submit", async (event) => {
     passwordToggle.textContent = "表示";
     say("");
     overview = null;
+  desk = null;
     goHome(true);
     await route();
   } catch (error) {
@@ -546,6 +597,7 @@ disableButton.addEventListener("click", async () => {
 $("logout-button").addEventListener("click", async () => {
   signOut();
   overview = null;
+  desk = null;
   showFetchedAt(null);
   goHome(true);
   await route();
@@ -560,6 +612,7 @@ window.addEventListener("hashchange", () => {
 // 通信エラーではここに来ない（session.js が NetworkError として投げ、画面に残す）。
 setSignedOutHandler((message) => {
   overview = null;
+  desk = null;
   showFetchedAt(null);
   showView("login");
   prepareLogin();
@@ -572,6 +625,7 @@ navigator.serviceWorker?.addEventListener("message", async (event) => {
   const data = event.data.data || {};
   // 通知は「その日のバッチが終わった」合図なので、必ず最新を取り直してから出す。
   overview = null;
+  desk = null;
   if (data.ticker) location.hash = `#/s/${encodeURIComponent(data.ticker)}`;
   else if (location.hash && location.hash !== "#/") goHome();
   else await route();
@@ -583,9 +637,14 @@ const STALE_MS = 30 * 60_000;
 document.addEventListener("visibilitychange", async () => {
   if (document.visibilityState !== "visible" || !getSession()) return;
   const name = parseRoute().name;
-  if (name !== "home" && name !== "all") return;
+  if (!["home", "all", "account", "picks", "market"].includes(name)) return;
+  if (name === "account") {
+    // 入力の途中で画面を作り直さない
+    if (document.querySelector("#view-account input:focus, #view-account details[open], #view-account .form")) return;
+  }
   if (overview && Date.now() - overview.fetchedAt.getTime() < STALE_MS) return;
   overview = null;
+  desk = null;
   await route({ force: true });
 });
 
