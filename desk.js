@@ -11,7 +11,7 @@
 import { rest, select } from "./session.js";
 import { barList, divergingBars, tableView } from "./charts.js";
 import {
-  BENCH, DEFAULT_SETTINGS, EXIT_REASONS, HIGH_SIGMA, LOT, buildLedger, decodeCsv, jstDay, planFor, readTradeCsv, riskBudget, sellLine, sizeTrade, stopPrice, withKeys,
+  BENCH, DEFAULT_SETTINGS, EXIT_REASONS, HIGH_SIGMA, LOT, buildLedger, decodeCsv, jstDay, planFor, readTradeCsv, riskBudget, sellLine, sizeTrade, stageWorsened, stopPrice, withKeys,
 } from "./ledger.js";
 
 const el = (tag, className, text) => {
@@ -101,6 +101,17 @@ async function loadCloses(trades) {
   return closes;
 }
 
+/** 最初の約定日から後の、地合いの段階の並び。 */
+async function loadStages(trades) {
+  if (!trades.length) return [];
+  const rows = [];
+  for (let offset = 0; ; offset += PAGE) {
+    const page = await select(`daily_context?select=run_date,stage:payload->regime->stage&run_date=gte.${trades[0].trade_date}&order=run_date.asc&limit=${PAGE}&offset=${offset}`);
+    rows.push(...page.map((x) => ({ date: x.run_date, stage: x.stage })));
+    if (page.length < PAGE) return rows;
+  }
+}
+
 /** 相場と口座をまとめて取る。表がまだ無い（準備前）ときは、その旨を持って返す。 */
 export async function loadDesk() {
   const [context, account] = await Promise.all([
@@ -121,13 +132,14 @@ export async function loadDesk() {
   const settings = { ...DEFAULT_SETTINGS, ...(settingsRows[0] || {}) };
   for (const key of Object.keys(DEFAULT_SETTINGS)) settings[key] = Number(settings[key]);
   const planMap = Object.fromEntries(plans.map((p) => [p.ticker, p]));
-  const closes = await loadCloses(trades).catch((error) => { if (isMissingTable(error)) return {}; throw error; });
+  const missing = (empty) => (error) => { if (isMissingTable(error)) return empty; throw error; };
+  const [closes, stages] = await Promise.all([loadCloses(trades).catch(missing({})), loadStages(trades).catch(missing([]))]);
   const extra = { closes, cashMoves };
   const ledger = buildLedger(trades, settings, payload.stocks || {}, extra);
   return {
     ready: account !== null, hasSettings: settingsRows.length > 0,
     contextDate: context?.run_date || null, context: payload, stocks: payload.stocks || {},
-    settings, trades, extra, plans: planMap, ledger, budget: riskBudget(ledger, settings, planMap),
+    settings, trades, extra, stages, plans: planMap, ledger, budget: riskBudget(ledger, settings, planMap),
   };
 }
 
@@ -167,7 +179,7 @@ async function act(b, message, work) {
 
 // ── 口座 ────────────────────────────────────────────────────────────────────
 
-const accountState = { panel: null };
+const accountState = { panel: null, preset: null };
 
 export function renderAccount(root, desk, reload) {
   root.textContent = "";
@@ -211,11 +223,14 @@ export function renderAccount(root, desk, reload) {
   // 記録
   const record = block("取引を記録する");
   const buttons = el("div", "pair");
-  const toggle = (name) => () => { accountState.panel = accountState.panel === name ? null : name; redraw(); };
+  const toggle = (name) => () => { accountState.panel = accountState.panel === name ? null : name; accountState.preset = null; redraw(); };
   buttons.append(button("CSVを読み込む", "ghost", toggle("csv")), button("1件ずつ入れる", "ghost", toggle("manual")), button("松井証券と合わせる", "ghost", toggle("match")));
   record.append(buttons);
   if (accountState.panel === "csv") record.append(csvPanel(desk, reload));
-  if (accountState.panel === "manual") record.append(manualPanel(desk, reload));
+  if (accountState.panel === "manual") {
+    record.append(manualPanel(desk, reload, accountState.preset || {}));
+    if (accountState.preset) setTimeout(() => record.scrollIntoView({ block: "start" }));
+  }
   if (accountState.panel === "match") record.append(matchPanel(desk, reload));
   root.append(record);
 
@@ -320,6 +335,25 @@ function matchPanel(desk, reload) {
   return box;
 }
 
+const IDLE_DAYS = 15; // これだけ高値を更新しなければ「伸びていない」と知らせる（売る合図ではない）
+const daysBetween = (from, to) => Math.round((Date.parse(to) - Date.parse(from)) / 86400000);
+
+/** 地合いの段階が悪くなったときの選択。どれも勧めない。 */
+function stageNotice(p, worse, desk, savePlan, reload) {
+  const box = el("div", "raise");
+  box.append(el("p", null, `${fmtDay(worse.date)} に、地合いの段階が ${worse.from} → ${worse.to} になりました。どうするかを選んでください。`));
+  box.append(el("p", "note", desk.context.regime?.note || "過去の検証では、段階2の日に買った株の方が、その後15日の平均は段階0の日より高めでした（回数は少なめ）。悪くなったら売る方が良い、とは確かめられていません。"));
+  const msg = el("p", "form-message");
+  const ack = (values, after) => async (event) => act(event.currentTarget, msg, async () => { await savePlan({ stage_ack: desk.contextDate, ...values }); after?.(); await reload(); });
+  const near = stopPrice(p.close ?? p.avg, desk.settings.trail_pct / 2);
+  const row = el("div", "pair");
+  row.append(button("そのまま持つ", "ghost", ack({})));
+  if (p.close !== null && near > sellLine(p, desk.settings, desk.plans).now) row.append(button(`線を ${yen(near)} に近づけた`, "ghost", ack({ stop_price: near })));
+  row.append(button("売った", "ghost", () => { accountState.panel = "manual"; accountState.preset = { ticker: p.ticker, qty: p.qty, side: "sell", exit: "regime" }; reload(); }));
+  box.append(row, el("p", "note", "線を近づけるときも売るときも、先に松井証券の注文を直してください。"), msg);
+  return box;
+}
+
 const ORDER_WARN_DAYS = 25; // 返済予約の期限は最長で翌月の同じ日
 function positionCard(p, desk, reload) {
   const plan = planFor(p, desk.plans) || {};
@@ -338,7 +372,7 @@ function positionCard(p, desk, reload) {
     if (p.close <= stop) card.append(el("p", "alert", `終値が売る線（${yen(stop)}）以下です。松井証券の注文と約定を確かめてください。`));
     else card.append(el("p", "distance", `売る線まで あと ${plainPct((p.close - stop) / p.close, 1)}`));
   } else card.append(el("p", "note", "終値のデータが無いため、買値で数えています。"));
-  const savePlan = (values) => upsert("account_plans", "owner,ticker", [{ ticker: p.ticker, stop_price: stop, review_date: plan.review_date || null, reason: plan.reason || null, ...values }]);
+  const savePlan = (values) => upsert("account_plans", "owner,ticker", [{ ticker: p.ticker, stop_price: stop, stage_ack: plan.stage_ack || null, reason: plan.reason || null, ...values }]);
   if (next && p.close > next) {
     const raise = el("div", "raise");
     raise.append(el("p", null, `売る線を ${yen(stop)} → ${yen(next)} に上げられます。`));
@@ -348,33 +382,33 @@ function positionCard(p, desk, reload) {
     raise.append(msg, done);
     card.append(raise);
   }
-  if (plan.review_date && plan.review_date <= today()) {
-    card.append(p.rate > 0
-      ? el("p", "note", `見直す日（${fmtDay(plan.review_date)}）を過ぎましたが、利益が出ています。売る線に届くまで持つのが、いまの決まりです。`)
-      : el("p", "alert", `見直す日（${fmtDay(plan.review_date)}）になりました。伸びていないので、手放すかを決めてください。`));
+  const worse = stageWorsened(desk.stages, p.since, plan.stage_ack);
+  if (worse) card.append(stageNotice(p, worse, desk, savePlan, reload));
+  for (const n of (desk.stocks[p.ticker]?.news || []).filter((x) => x.date >= p.since)) {
+    card.append(el("p", "alert", `${fmtDay(n.date)} ${n.label}。${plan.reason ? `買った理由「${plan.reason}」` : "買った理由"}がいまも成り立つか、確かめてください。`));
   }
+  if (p.idle >= IDLE_DAYS) card.append(el("p", "note", `${p.idle}取引日、一番高い終値を更新していません。このまま持つか、ほかの候補に入れ替えるかを考える目安です。`));
   if (addDays(plan.updated_at ? jstDay(plan.updated_at) : p.since, ORDER_WARN_DAYS) <= today()) card.append(el("p", "alert", "松井証券の返済予約の期限が近いかもしれません。切れると損切りが働かないので、期限を確かめてください。"));
   const earnings = desk.stocks[p.ticker]?.earnings;
   if (earnings) card.append(el("p", "note", `決算：${earnings}`));
   card.append(facts([
     ["株数", `${p.qty}株`], ["買値の平均", yen(p.avg)], ["終値", p.close === null ? "—" : yen(p.close)],
-    [plan.stop_price ? "売る線" : "売る線（標準の損切り）", yen(stop)], ["途中の最高／最安", `${pct(p.best ?? NaN)}／${pct(p.worst ?? NaN)}`], ["見直す日", fmtDay(plan.review_date)],
+    [plan.stop_price ? "売る線" : "売る線（標準の損切り）", yen(stop)], ["途中の最高／最安", `${pct(p.best ?? NaN)}／${pct(p.worst ?? NaN)}`], ["持っている日数", `${daysBetween(p.since, today())}日`],
   ]));
   if (plan.reason) card.append(el("p", "reason", `買った理由：${plan.reason}`));
 
   const edit = el("details", "edit");
   edit.append(el("summary", null, "売る線・理由を書き換える"));
   const stopF = field("売る線（円）", { type: "number", inputmode: "decimal", min: "1", step: "any", value: stop });
-  const dayF = field("見直す日", { type: "date", value: plan.review_date || addDays(p.since, 21) });
   const whyF = field("買った理由", { type: "text", maxlength: "200", value: plan.reason || "" });
   const msg = el("p", "form-message");
   const save = button("保存する", "primary", () => act(save, msg, async () => {
     const value = Number(stopF.input.value);
     if (!(value > 0)) throw new Error("売る線を数字で入れてください。");
-    await savePlan({ stop_price: value, review_date: dayF.input.value || null, reason: whyF.input.value.trim() || null });
+    await savePlan({ stop_price: value, reason: whyF.input.value.trim() || null });
     await reload();
   }));
-  edit.append(stopF.wrap, dayF.wrap, whyF.wrap, el("p", "note", "ここを変えても、松井証券の注文は変わりません。"), msg, save);
+  edit.append(stopF.wrap, whyF.wrap, el("p", "note", "ここを変えても、松井証券の注文は変わりません。"), msg, save);
   card.append(edit);
   return card;
 }
@@ -422,12 +456,12 @@ function manualPanel(desk, reload, preset = {}) {
   const box = el("div", "card compact form");
   const f = {
     date: field("約定日", { type: "date", value: today() }),
-    side: field("売買", { options: [["buy", "買い"], ["sell", "売り"]], value: "buy" }),
+    side: field("売買", { options: [["buy", "買い"], ["sell", "売り"]], value: preset.side || "buy" }),
     ticker: field("銘柄コード", { type: "text", maxlength: "4", autocapitalize: "characters", autocomplete: "off", value: preset.ticker || "" }),
     qty: field("株数", { type: "number", inputmode: "numeric", min: "1", value: preset.qty || LOT }),
     price: field("約定した値段（円）", { type: "number", inputmode: "decimal", min: "0", step: "any", value: preset.price || "" }),
   };
-  const exitF = field("売った理由", { options: exitOptions(), value: "" });
+  const exitF = field("売った理由", { options: exitOptions(), value: preset.exit || "" });
   const showExit = () => { exitF.wrap.hidden = f.side.input.value !== "sell"; };
   f.side.input.addEventListener("change", showExit);
   showExit();
@@ -449,9 +483,10 @@ function manualPanel(desk, reload, preset = {}) {
     const same = desk.trades.filter((t) => t.trade_date === trade.trade_date && t.ticker === ticker && t.side === side && Number(t.qty) === qty && Number(t.price) === price);
     await saveTrades([withKeys([...same, trade]).at(-1)], "manual");
     if (side === "buy" && preset.stop) {
-      await upsert("account_plans", "owner,ticker", [{ ticker, stop_price: preset.stop, review_date: addDays(trade.trade_date, 21), reason: preset.reason || null }]);
+      await upsert("account_plans", "owner,ticker", [{ ticker, stop_price: preset.stop, stage_ack: null, reason: preset.reason || null }]);
     }
     accountState.panel = null;
+    accountState.preset = null;
     if (preset.ticker) location.hash = "#/account";
     await reload();
   }));
@@ -613,7 +648,7 @@ export function renderPlan(root, desk, row, ticker, sectorName, reload) {
       ["銘柄", `${ticker} ${row?.name || stock.name || ""}`], ["買い", `${plan.shares}株・指値 ${price.toLocaleString()}円`],
       ["返済予約", "損切り（逆指値）"], ["トリガーの値幅", `約定単価から −${width}円`], ["予約値段", "成行"], ["予約の期限", "期間指定（最長で翌月の同じ日）"],
     ]));
-    memo.append(el("p", "note", "利益確定の値は決めません。伸びたら、口座の画面に出る線に合わせて損切りの注文を上げます。大きく下げて始まった日は、決めた値より安く売れることがあります。"));
+    memo.append(el("p", "note", "利益確定の値も、持つ日数も決めません。伸びたら、口座の画面に出る線に合わせて損切りの注文を上げます。大きく下げて始まった日は、決めた値より安く売れることがあります。"));
     const text = `${ticker} ${row?.name || stock.name || ""}\n現物買い ${plan.shares}株 指値${price}円\n返済予約 逆指値：約定単価から−${width}円で成行・期間指定`;
     const copied = el("p", "form-message");
     memo.append(button("内容をコピー", "ghost", async () => {

@@ -194,7 +194,7 @@ export const TABLES = {
     trade("2026-11-24", C, "buy", 455), { ...trade("2026-12-08", C, "sell", 498), exit_reason: "trail" }, trade("2026-12-02", D, "buy", 688), trade("2026-12-11", D, "sell", 633),
     trade("2026-12-15", HELD, "buy", 640),
   ],
-  account_plans: [{ ticker: HELD.ticker, stop_price: 589, updated_at: "2026-12-15T10:00:00Z", review_date: "2027-01-05", reason: "業績の伸びに対して割安（見本）" }],
+  account_plans: [{ ticker: HELD.ticker, stop_price: 589, updated_at: "2026-12-15T10:00:00Z", reason: "業績の伸びに対して割安（見本）" }],
 };
 TABLES.account_cash = [];
 // 終値の列（作り物）。約定の値段を通るように、日ごとにまっすぐ結んで少し揺らす
@@ -280,6 +280,7 @@ export function answer(table, url) {
     const offset = Number(param(url, "offset") || 0);
     return TABLES.daily_closes.filter((r) => tickers.includes(r.ticker) && r.run_date >= from).slice(offset, offset + Number(param(url, "limit")));
   }
+  if (table === "daily_context" && param(url, "run_date")) return weekdays("2026-11-04", "2026-12-22").map((run_date) => ({ run_date, stage: run_date >= "2026-12-21" ? 1 : 0 }));
   if (table === "daily_context") return [{ run_date: DATES[0], payload: CONTEXT }];
   if (TABLES[table]) return TABLES[table].slice().sort((a, b) => (a.trade_date || "").localeCompare(b.trade_date || ""));
   if (table === "screening_results") {

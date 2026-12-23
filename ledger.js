@@ -22,7 +22,9 @@ export const BENCH = "1306"; // 比べる相手（TOPIX連動ETF）
 export const EXIT_REASONS = {
   stop: { label: "最初の損切りの線に届いた", rule: true },
   trail: { label: "上げた線に届いた", rule: true },
-  review: { label: "見直す日に伸びていなかった", rule: true },
+  regime: { label: "地合いの段階が悪くなった", rule: true },
+  thesis: { label: "買った理由が崩れた", rule: true },
+  stalled: { label: "伸びないので入れ替えた", rule: true },
   early: { label: "線に届く前に利益を確定した", rule: false },
   late: { label: "線を割ったのに、すぐ売らなかった", rule: false },
   other: { label: "決めていなかった売り", rule: false },
@@ -164,8 +166,12 @@ export function readTradeCsv(text) {
 
 /** その期間（両端を含む）の終値の最高と最安。終値が1つも無ければ null。 */
 export function closeRange(series, from, to = "9999-12-31") {
-  const values = Object.entries(series || {}).filter(([d]) => d >= from && d <= to).map(([, v]) => Number(v)).filter((v) => v > 0);
-  return values.length ? { peak: Math.max(...values), trough: Math.min(...values) } : null;
+  const rows = Object.entries(series || {}).map(([d, v]) => [d, Number(v)]).filter(([d, v]) => d >= from && d <= to && v > 0).sort(([a], [b]) => a.localeCompare(b));
+  if (!rows.length) return null;
+  const values = rows.map(([, v]) => v);
+  const peak = Math.max(...values);
+  // idle：最後に一番高い終値を付けてから、何取引日たったか
+  return { peak, trough: Math.min(...values), idle: rows.length - 1 - values.lastIndexOf(peak) };
 }
 
 /**
@@ -227,7 +233,7 @@ export function buildLedger(trades, settings, quotes = {}, { closes = {}, cashMo
     const close = Number(quote?.close);
     const known = close > 0;
     const range = closeRange(closes[p.ticker], p.since);
-    return { ...p, peak: range?.peak ?? null, best: range ? range.peak / avg - 1 : null, worst: range ? range.trough / avg - 1 : null,
+    return { ...p, peak: range?.peak ?? null, idle: range?.idle ?? null, best: range ? range.peak / avg - 1 : null, worst: range ? range.trough / avg - 1 : null,
       benchPnl: p.units !== null && benchLast ? p.units * benchLast - p.cost : null, avg, close: known ? close : null, value: known ? close * p.qty : p.cost, pnl: known ? close * p.qty - p.cost : null, rate: known ? close / avg - 1 : null, sector: quote?.sector || null };
   });
   const value = positions.reduce((s, p) => s + p.value, 0);
@@ -287,6 +293,19 @@ export function sellLine(position, settings, plans = {}) {
   const now = Number(planFor(position, plans)?.stop_price) || stopPrice(position.avg, settings.stop_pct);
   const raised = position.peak ? stopPrice(position.peak, settings.trail_pct) : 0;
   return { now, next: raised > now ? raised : null };
+}
+
+/**
+ * 持っている間に、地合いの段階が悪くなった一番新しい日。確認済み（ack の日まで）なら null。
+ * history は [{date, stage}]。買った日の段階を起点に、数字が増えた日だけを見る。
+ */
+export function stageWorsened(history, since, ack = null) {
+  const days = (history || []).filter((h) => h.stage !== null && h.stage !== undefined && h.date >= since).map((h) => ({ date: h.date, stage: Number(h.stage) })).sort((a, b) => a.date.localeCompare(b.date));
+  let hit = null;
+  for (let i = 1; i < days.length; i += 1) if (days[i].stage > days[i - 1].stage) hit = { date: days[i].date, from: days[i - 1].stage, to: days[i].stage };
+  // そのあと元の段階まで戻っていれば、もう知らせない
+  if (!hit || days.at(-1).stage <= hit.from || (ack && ack >= hit.date)) return null;
+  return hit;
 }
 
 /** 損失の枠：上限・いま使っている分・残り。損切りの値が未登録の保有は標準の幅で数える。 */

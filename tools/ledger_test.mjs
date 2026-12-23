@@ -1,6 +1,6 @@
 // node tools/ledger_test.mjs
 import assert from "node:assert/strict";
-import { DEFAULT_SETTINGS as S, buildLedger, decodeCsv, readTradeCsv, riskBudget, sellLine, sizeTrade, stopPrice } from "../ledger.js";
+import { DEFAULT_SETTINGS as S, buildLedger, decodeCsv, readTradeCsv, riskBudget, sellLine, sizeTrade, stageWorsened, stopPrice } from "../ledger.js";
 let n = 0;
 const test = (name, fn) => { fn(); n += 1; console.log("PASS ", name); };
 const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-6, `${a} != ${b}`);
@@ -99,5 +99,18 @@ test("損小利大：勝率4割でも、勝ちが負けの2倍ならプラス", 
 test("入出金は損益に数えず、税金と配当は数える", () => {
   const l = buildLedger([], S, {}, { cashMoves: [{ kind: "transfer", amount: 40000 }, { kind: "tax", amount: -2000 }, { kind: "dividend", amount: 500 }] });
   near(l.cash, 198500); near(l.change, -1500); near(l.capital, 200000);
+});
+const H = (...stages) => stages.map((stage, i) => ({ date: `2026-12-0${i + 1}`, stage }));
+test("地合い：持っている間に悪くなった日だけを知らせ、確認後と、戻った後は出さない", () => {
+  assert.deepEqual(stageWorsened(H(0, 0, 1), "2026-12-01"), { date: "2026-12-03", from: 0, to: 1 });
+  assert.equal(stageWorsened(H(0, 0, 1), "2026-12-03"), null); // 悪い段階と知って買った
+  assert.equal(stageWorsened(H(0, 0, 1), "2026-12-01", "2026-12-03"), null);
+  assert.deepEqual(stageWorsened(H(0, 1, 2), "2026-12-01", "2026-12-02"), { date: "2026-12-03", from: 1, to: 2 });
+  assert.equal(stageWorsened(H(0, 1, 0), "2026-12-01"), null);
+  assert.equal(stageWorsened(H(2, 1, null), "2026-12-01"), null);
+});
+test("伸びていない日数は、最後に高値を付けた終値から数える", () => {
+  const l = buildLedger([t("2026-12-01", "1111", "buy", 100, 500)], S, {}, { closes });
+  assert.equal(l.positions[0].idle, 1);
 });
 console.log(`${n} 件 すべて PASS`);
