@@ -385,7 +385,9 @@ function positionCard(p, desk, reload) {
   const worse = stageWorsened(desk.stages, p.since, plan.stage_ack);
   if (worse) card.append(stageNotice(p, worse, desk, savePlan, reload));
   for (const n of (desk.stocks[p.ticker]?.news || []).filter((x) => x.date >= p.since)) {
-    card.append(el("p", "alert", `${fmtDay(n.date)} ${n.label}。${plan.reason ? `買った理由「${plan.reason}」` : "買った理由"}がいまも成り立つか、確かめてください。`));
+    card.append(el("p", "alert", n.kind === "split"
+      ? `${fmtDay(n.date)} ${n.label}。アプリの株数・買値・売る線は自動では直りません。松井証券の数字に合わせて直すまで、この銘柄の表示は当てになりません。`
+      : `${fmtDay(n.date)}の開示「${n.label}」。${plan.reason ? `買った理由「${plan.reason}」` : "買った理由"}がいまも成り立つか、確かめてください。`));
   }
   if (p.idle >= IDLE_DAYS) card.append(el("p", "note", `${p.idle}取引日、一番高い終値を更新していません。このまま持つか、ほかの候補に入れ替えるかを考える目安です。`));
   if (addDays(plan.updated_at ? jstDay(plan.updated_at) : p.since, ORDER_WARN_DAYS) <= today()) card.append(el("p", "alert", "松井証券の返済予約の期限が近いかもしれません。切れると損切りが働かないので、期限を確かめてください。"));
@@ -700,7 +702,7 @@ export function renderMarket(root, desk, overview, sectorName) {
     hero.append(facts([["TOPIX連動ETF（1306）と200日平均の差", pct(c.regime.vs_sma200), tone(c.regime.vs_sma200)], ["最近60日の高値から", pct(c.regime.drawdown60), tone(c.regime.drawdown60)]]));
     root.append(hero);
     if (c.regime.past?.length) {
-      const past = tableView("同じ段階だった日の、その後15日", ["期間", "平均", "プラス", "下位5%"], c.regime.past.map((r) => [r.label, pct(r.mean), plainPct(r.win_rate), pct(r.p5)]));
+      const past = tableView("同じ段階だった日の、その後15日", ["期間", "平均", "プラス", "下位5%", "重ならない回数"], c.regime.past.map((r) => [r.label, pct(r.mean), plainPct(r.win_rate), pct(r.p5), `${r.points ?? "—"}`]));
       root.append(past, el("p", "note", "過去の記録です。入る量は自分で選びます。"));
     }
   }
