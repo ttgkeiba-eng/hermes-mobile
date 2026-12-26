@@ -182,7 +182,7 @@ const CONTEXT = {
   breadth: { up: all.filter((s) => s.chg1 > 0).length, down: all.filter((s) => s.chg1 < 0).length, flat: all.filter((s) => s.chg1 === 0).length, above25: 0.46 },
   sectors: SECTORS.map((key) => { const rows = all.filter((s) => s.sector === key); return { key, n: rows.length, chg1: avg(rows, "chg1"), chg5: avg(rows, "chg5"), chg20: avg(rows, "chg20") }; }),
   events: [{ date: "2026-12-30", label: "大納会（見本）" }, { date: "2027-01-04", label: "大発会（見本）" }],
-  stocks: CONTEXT_STOCKS,
+  stocks: CONTEXT_STOCKS, news_through: "2026-12-22", others: {},
 };
 const trade = (trade_date, stock, side, price, qty = 100) => ({ trade_date, ticker: stock.ticker, name: stock.name, side, qty, price, fee: 0, source: "csv", dedupe_key: [trade_date, stock.ticker, side, qty, price, 1].join("|") });
 const [A, B, C, D, HELD] = STOCKS.slice(60, 65);

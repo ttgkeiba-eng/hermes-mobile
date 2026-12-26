@@ -114,4 +114,19 @@ test("伸びていない日数は、最後に高値を付けた終値から数�
   const l = buildLedger([t("2026-12-01", "1111", "buy", 100, 500)], S, {}, { closes });
   assert.equal(l.positions[0].idle, 1);
 });
+test("1306 が分割しても、比べる相手の損益が変わらない", () => {
+  const trades = [t("2026-12-01", "1111", "buy", 100, 500)];
+  const run = (b) => buildLedger(trades, S, { 1111: { close: 550 } }, { closes: { 1306: b } }).versus.bench;
+  near(run({ "2026-12-01": 4000, "2026-12-02": 4040, "2026-12-03": 4200 }), 2500);
+  near(run({ "2026-12-01": 4000, "2026-12-02": 404, "2026-12-03": 420 }), 2500);
+  near(run({ "2026-12-01": 400, "2026-12-02": 4040, "2026-12-03": 4200 }), 2500);
+});
+test("相場の写しから外れた株は、届いている一番新しい終値で数える", () => {
+  const trades = [t("2026-12-01", "1111", "buy", 100, 500)];
+  const c = { 1111: { "2026-12-02": 480, "2026-12-01": 510 } };
+  const p = buildLedger(trades, S, {}, { closes: c }).positions[0];
+  near(p.pnl, -2000); assert.equal(p.closeDay, "2026-12-02");
+  assert.equal(buildLedger(trades, S, { 1111: { close: 490 } }, { closes: c }).positions[0].closeDay, null);
+  assert.equal(buildLedger(trades, S).positions[0].close, null);
+});
 console.log(`${n} 件 すべて PASS`);

@@ -175,13 +175,39 @@ export function closeRange(series, from, to = "9999-12-31") {
 }
 
 /**
+ * 1306 の終値を、分割の前後で比べられるようにそろえる（一番新しい値の単位に合わせる）。
+ * 指数に連動する ETF が前の終値から 1.8 倍以上・1/1.8 以下になることは無いので、分割・併合とみなす。
+ */
+export function alignSplits(series) {
+  const rows = Object.entries(series || {}).map(([d, v]) => [d, Number(v)]).filter(([, v]) => v > 0).sort(([a], [b]) => a.localeCompare(b));
+  const out = {};
+  let factor = 1;
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const next = rows[i + 1]?.[1];
+    if (next) {
+      const ratio = rows[i][1] / next;
+      if (ratio >= 1.8) factor /= Math.round(ratio);
+      else if (ratio <= 1 / 1.8) factor *= Math.round(1 / ratio);
+    }
+    out[rows[i][0]] = rows[i][1] * factor;
+  }
+  return out;
+}
+
+/** 相場の写しに無い銘柄（母集団から外れた・当日の値が無い）は、届いている一番新しい終値を使う。 */
+function lastClose(series) {
+  const day = Object.keys(series || {}).filter((d) => Number(series[d]) > 0).sort().at(-1);
+  return day ? { close: Number(series[day]), day } : null;
+}
+
+/**
  * 約定の一覧から口座の状態を出す。平均取得単価は移動平均。取引の損益は税引き前。
  * 買いの記録が無い売りは、損益を出さずに problems へ入れる。
  * closes は {銘柄: {日付: 終値}}。1306 を同じ日に同じ金額だけ買った場合との比較と、途中の最高・最安に使う。
  * cashMoves は入出金・税金・配当など。入出金（transfer）だけは元手に足し、損益に数えない。
  */
 export function buildLedger(trades, settings, quotes = {}, { closes = {}, cashMoves = [] } = {}) {
-  const bench = closes[BENCH] || {};
+  const bench = alignSplits(closes[BENCH]);
   const benchDays = Object.keys(bench).sort();
   const benchLast = Number(bench[benchDays.at(-1)]) || null;
   // 同じ日は買いを先に数える（約定の時刻が CSV に無いため）
@@ -230,11 +256,12 @@ export function buildLedger(trades, settings, quotes = {}, { closes = {}, cashMo
   const positions = [...open.values()].map((p) => {
     const quote = quotes[p.ticker];
     const avg = p.cost / p.qty;
-    const close = Number(quote?.close);
+    const late = Number(quote?.close) > 0 ? null : lastClose(closes[p.ticker]);
+    const close = late ? late.close : Number(quote?.close);
     const known = close > 0;
     const range = closeRange(closes[p.ticker], p.since);
     return { ...p, peak: range?.peak ?? null, idle: range?.idle ?? null, best: range ? range.peak / avg - 1 : null, worst: range ? range.trough / avg - 1 : null,
-      benchPnl: p.units !== null && benchLast ? p.units * benchLast - p.cost : null, avg, close: known ? close : null, value: known ? close * p.qty : p.cost, pnl: known ? close * p.qty - p.cost : null, rate: known ? close / avg - 1 : null, sector: quote?.sector || null };
+      benchPnl: p.units !== null && benchLast ? p.units * benchLast - p.cost : null, avg, close: known ? close : null, closeDay: late?.day || null, value: known ? close * p.qty : p.cost, pnl: known ? close * p.qty - p.cost : null, rate: known ? close / avg - 1 : null, sector: quote?.sector || null };
   });
   const value = positions.reduce((s, p) => s + p.value, 0);
   const equity = cash + value;

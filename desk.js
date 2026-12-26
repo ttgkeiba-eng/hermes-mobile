@@ -218,6 +218,7 @@ export function renderAccount(root, desk, reload) {
   const hold = block("持っている株", `${ledger.positions.length} 銘柄`);
   if (!ledger.positions.length) hold.append(el("p", "empty", "いまは持っていません。"));
   for (const p of ledger.positions) hold.append(positionCard(p, desk, reload));
+  if (ledger.positions.length) hold.append(el("p", "note", desk.context.news_through ? `会社の開示は ${fmtDay(desk.context.news_through)} に集めた分までです。当日の開示は、次の取引日の夜に出ます。` : "会社の開示の記録が届いていません。"));
   root.append(hold);
 
   // 記録
@@ -372,6 +373,7 @@ function positionCard(p, desk, reload) {
     if (p.close <= stop) card.append(el("p", "alert", `終値が売る線（${yen(stop)}）以下です。松井証券の注文と約定を確かめてください。`));
     else card.append(el("p", "distance", `売る線まで あと ${plainPct((p.close - stop) / p.close, 1)}`));
   } else card.append(el("p", "note", "終値のデータが無いため、買値で数えています。"));
+  if (p.closeDay && p.closeDay < desk.contextDate) card.append(el("p", "note", `${fmtDay(p.closeDay)} の終値で数えています。その後の終値が届いていません。`));
   const savePlan = (values) => upsert("account_plans", "owner,ticker", [{ ticker: p.ticker, stop_price: stop, stage_ack: plan.stage_ack || null, reason: plan.reason || null, ...values }]);
   if (next && p.close > next) {
     const raise = el("div", "raise");
@@ -384,7 +386,7 @@ function positionCard(p, desk, reload) {
   }
   const worse = stageWorsened(desk.stages, p.since, plan.stage_ack);
   if (worse) card.append(stageNotice(p, worse, desk, savePlan, reload));
-  for (const n of (desk.stocks[p.ticker]?.news || []).filter((x) => x.date >= p.since)) {
+  for (const n of ((desk.stocks[p.ticker] || desk.context.others?.[p.ticker])?.news || []).filter((x) => x.date >= p.since)) {
     card.append(el("p", "alert", n.kind === "split"
       ? `${fmtDay(n.date)} ${n.label}。アプリの株数・買値・売る線は自動では直りません。松井証券の数字に合わせて直すまで、この銘柄の表示は当てになりません。`
       : `${fmtDay(n.date)}の開示「${n.label}」。${plan.reason ? `買った理由「${plan.reason}」` : "買った理由"}がいまも成り立つか、確かめてください。`));
