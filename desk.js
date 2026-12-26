@@ -525,7 +525,7 @@ function settingsPanel(desk, reload) {
 // ── 候補 ────────────────────────────────────────────────────────────────────
 
 const PICK_TOP = 30; // Hermes の上位いくつから探すか
-const PICK_SHOW = 10; // 1日に見る候補は10銘柄まで（川村さんの方針）
+const PICK_SHOW = 10; // 1日に見る候補は10銘柄まで
 const pickState = { mode: "split" };
 
 function cautions(row, stock, desk) {
