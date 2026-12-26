@@ -218,7 +218,12 @@ export function renderAccount(root, desk, reload) {
   const hold = block("持っている株", `${ledger.positions.length} 銘柄`);
   if (!ledger.positions.length) hold.append(el("p", "empty", "いまは持っていません。"));
   for (const p of ledger.positions) hold.append(positionCard(p, desk, reload));
-  if (ledger.positions.length) hold.append(el("p", "note", desk.context.news_through ? `会社の開示は ${fmtDay(desk.context.news_through)} に集めた分までです。当日の開示は、次の取引日の夜に出ます。` : "会社の開示の記録が届いていません。"));
+  if (ledger.positions.length) {
+    const through = desk.context.news_through;
+    hold.append(el("p", "note", `${through ? `会社の開示は ${fmtDay(through)} の夕方までに取れた分です。` : "会社の開示の記録が届いていません。"}知らせが無くても、開示が無かったとは限りません。売買の前に、松井証券などで確かめてください。`));
+    const outside = ledger.positions.filter((p) => !desk.stocks[p.ticker]).map((p) => p.ticker);
+    if (outside.length) hold.append(el("p", "note", `${outside.join("・")} は、いまHermesが見ている銘柄に入っていないため、新しい開示が届きません。`));
+  }
   root.append(hold);
 
   // 記録
