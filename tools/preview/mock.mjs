@@ -4,6 +4,8 @@
 // 実在の銘柄・実際のスコアとは関係ない。形だけ本物（screening_results /
 // scoring_breakdown / daily_articles / diff_reports）に合わせている。
 
+import { SHEETS } from "./sheets.mjs";
+
 const SECTORS = [
   "Industrials", "Consumer Cyclical", "Technology", "Basic Materials", "Real Estate",
   "Financial Services", "Consumer Defensive", "Healthcare", "Communication Services",
@@ -197,6 +199,13 @@ export const TABLES = {
   account_plans: [{ ticker: HELD.ticker, stop_price: 589, updated_at: "2026-12-15T10:00:00Z", reason: "業績の伸びに対して割安（見本）" }],
 };
 TABLES.account_cash = [];
+// 成長とチャートの判定（1銘柄1行）。終値は相場の写しにも合わせる
+const SHEET_STOCKS = STOCKS.slice(80, 80 + SHEETS.length);
+TABLES.stock_sheet = SHEETS.map((x, i) => {
+  const s = SHEET_STOCKS[i];
+  Object.assign(CONTEXT_STOCKS[s.ticker], { close: x.summary.close, chg1: x.summary.chg1, sigma20: 0.024 });
+  return { ...x, ticker: s.ticker, summary: { ...x.summary, name: s.name, sector: s.sector } };
+});
 // 終値の列（作り物）。約定の値段を通るように、日ごとにまっすぐ結んで少し揺らす
 const weekdays = (from, to) => { const out = []; for (let d = new Date(`${from}T00:00:00Z`); d.toISOString().slice(0, 10) <= to; d.setUTCDate(d.getUTCDate() + 1)) if (d.getUTCDay() % 6) out.push(d.toISOString().slice(0, 10)); return out; };
 const path = (ticker, from, to, a, b, bump) => { const days = weekdays(from, to); return days.map((run_date, i) => { const x = i / (days.length - 1); return { ticker, run_date, close: Math.round(a + (b - a) * x + a * bump * Math.sin(Math.PI * x)) }; }); };
@@ -282,6 +291,13 @@ export function answer(table, url) {
   }
   if (table === "daily_context" && param(url, "run_date")) return weekdays("2026-11-04", "2026-12-22").map((run_date) => ({ run_date, stage: run_date >= "2026-12-21" ? 1 : 0 }));
   if (table === "daily_context") return [{ run_date: DATES[0], payload: CONTEXT }];
+  if (table === "stock_sheet") {
+    const ticker = eq(url, "ticker");
+    const growth = eq(url, "growth");
+    const columns = param(url, "select").split(",");
+    return TABLES.stock_sheet.filter((r) => (!ticker || r.ticker === ticker) && (!growth || r.growth === growth))
+      .map((r) => Object.fromEntries(columns.map((k) => [k, r[k]])));
+  }
   if (TABLES[table]) return TABLES[table].slice().sort((a, b) => (a.trade_date || "").localeCompare(b.trade_date || ""));
   if (table === "screening_results") {
     const select = param(url, "select");

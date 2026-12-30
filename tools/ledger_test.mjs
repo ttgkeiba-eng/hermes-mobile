@@ -1,6 +1,6 @@
 // node tools/ledger_test.mjs
 import assert from "node:assert/strict";
-import { DEFAULT_SETTINGS as S, buildLedger, decodeCsv, readTradeCsv, riskBudget, sellLine, sizeTrade, stageWorsened, stopPrice } from "../ledger.js";
+import { DEFAULT_SETTINGS as S, buildLedger, checkWord, decodeCsv, growthPicks, readTradeCsv, riskBudget, sellLine, sizeTrade, stageWorsened, stopPrice } from "../ledger.js";
 let n = 0;
 const test = (name, fn) => { fn(); n += 1; console.log("PASS ", name); };
 const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-6, `${a} != ${b}`);
@@ -128,5 +128,27 @@ test("相場の写しから外れた株は、届いている一番新しい終�
   near(p.pnl, -2000); assert.equal(p.closeDay, "2026-12-02");
   assert.equal(buildLedger(trades, S, { 1111: { close: 490 } }, { closes: c }).positions[0].closeDay, null);
   assert.equal(buildLedger(trades, S).positions[0].close, null);
+});
+test("銘柄チェックの言葉：形・流れ・買えるかの順に決まる", () => {
+  const can = { shares: 100, blocked: null };
+  const cannot = { shares: 0, blocked: "100株でも、損失の枠を超えます。" };
+  const word = (state, plan) => checkWord({ state }, plan).key;
+  assert.deepEqual([word("ready", can), word("wait", can), word("skip", can), word(null, can)], ["ready", "wait", "skip", "none"]);
+  assert.deepEqual([word("ready", cannot), word("wait", cannot)], ["skip", "skip"]);
+  assert.match(checkWord({ state: "ready" }, cannot).reason, /損失の枠/);
+  assert.match(checkWord({ state: "skip" }, can).reason, /下降/);
+  assert.equal(word("ready", null), "ready"); // 口座の準備前でも、形は出す
+});
+test("成長の候補：買えるものだけ、形がそろった銘柄を先に、その中は売買代金の多い順", () => {
+  const row = (ticker, state, turnover, ok = true) => ({ ticker, summary: { state, turnover, ok } });
+  const rows = [row("A", "wait", 900), row("B", "ready", 100), row("C", "ready", 500), row("D", "skip", 999), row("E", "ready", 999, false), row("F", null, 50)];
+  const { fit, over } = growthPicks(rows, (s) => (s.ok ? { shares: 100 } : { shares: 0, blocked: "x" }));
+  assert.deepEqual(fit.map((x) => x.row.ticker), ["C", "B", "A", "F"]);
+  assert.deepEqual(over.map((x) => x.row.ticker), ["D", "E"]);
+});
+test("損切りの決め方は、買いの記録から売りの成績まで持ち越す（売り切ったら忘れる）", () => {
+  const l = buildLedger([{ ...t("2026-12-01", "1", "buy", 100, 500), stop_kind: "chart" }, t("2026-12-03", "1", "sell", 100, 550),
+    t("2026-12-04", "1", "buy", 100, 500), t("2026-12-05", "1", "sell", 100, 480)], S);
+  assert.deepEqual(l.closed.map((c) => c.stopKind), ["chart", null]);
 });
 console.log(`${n} 件 すべて PASS`);

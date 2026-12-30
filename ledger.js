@@ -30,6 +30,9 @@ export const EXIT_REASONS = {
   other: { label: "決めていなかった売り", rule: false },
 };
 
+// 買った時に、損切りの値をどう決めたか（あとで成績を比べるための印）
+export const STOP_KINDS = { pct: "決めた幅", chart: "チャートの案", own: "自分で入れた値" };
+
 // ── CSV ─────────────────────────────────────────────────────────────────────
 
 /** UTF-8 として読めなければ Shift_JIS として読む。 */
@@ -228,6 +231,7 @@ export function buildLedger(trades, settings, quotes = {}, { closes = {}, cashMo
       // 1306 の終値が無い日の買いが混ざったら、その銘柄は比べない（null のまま）
       pos.units = pos.units !== null && bench[t.trade_date] > 0 ? pos.units + (t.qty * t.price + t.fee) / Number(bench[t.trade_date]) : null;
       if (t.name) pos.name = t.name;
+      if (t.stop_kind) pos.stopKind = t.stop_kind;
       cash -= t.qty * t.price + t.fee;
       open.set(t.ticker, pos);
       continue;
@@ -244,7 +248,7 @@ export function buildLedger(trades, settings, quotes = {}, { closes = {}, cashMo
     const range = closeRange(closes[t.ticker], pos.since, t.trade_date);
     closed.push({
       ticker: t.ticker, name: t.name || pos.name, qty: t.qty, buy: avg, sell: t.price, since: pos.since, date: t.trade_date, pnl, rate: pnl / cost,
-      key: t.dedupe_key, exitReason: t.exit_reason || null,
+      key: t.dedupe_key, exitReason: t.exit_reason || null, stopKind: pos.stopKind || null,
       benchPnl: units !== null && bench[t.trade_date] > 0 ? units * Number(bench[t.trade_date]) - cost : null,
       best: range ? range.peak / avg - 1 : null, worst: range ? range.trough / avg - 1 : null,
     });
@@ -333,6 +337,28 @@ export function stageWorsened(history, since, ack = null) {
   // そのあと元の段階まで戻っていれば、もう知らせない
   if (!hit || days.at(-1).stage <= hit.from || (ack && ack >= hit.date)) return null;
   return hit;
+}
+
+/**
+ * 銘柄チェックの言葉。形と流れに、いまの資金で100株買えるかを足して決める。
+ * 「買い」とは言わない。plan は sizeTrade の結果（損切りの案が無ければ null）。
+ */
+export function checkWord(summary, plan) {
+  if (!summary.state) return { key: "none", label: "判定できない", reason: null };
+  if (summary.state === "skip") return { key: "skip", label: "見送り", reason: "流れが下降です。" };
+  if (plan && !plan.shares) return { key: "skip", label: "見送り", reason: plan.blocked };
+  return summary.state === "ready" ? { key: "ready", label: "形がそろった", reason: null } : { key: "wait", label: "待ち", reason: null };
+}
+
+/**
+ * 成長の候補。いまの資金で買えるものだけ、形がそろった銘柄を先に、その中は売買代金の多い順。
+ * rows は stock_sheet の行。sizeOf(summary) は sizeTrade の結果か null を返す。
+ */
+export function growthPicks(rows, sizeOf) {
+  const all = rows.map((row) => ({ row, plan: sizeOf(row.summary) }));
+  const fit = all.filter((x) => x.plan?.shares && x.row.summary.state !== "skip")
+    .sort((a, b) => (b.row.summary.state === "ready") - (a.row.summary.state === "ready") || b.row.summary.turnover - a.row.summary.turnover);
+  return { fit, over: all.filter((x) => !fit.includes(x)) };
 }
 
 /** 損失の枠：上限・いま使っている分・残り。損切りの値が未登録の保有は標準の幅で数える。 */

@@ -39,6 +39,7 @@ import {
 } from "./dashboard.js";
 import { loadBacklog, renderChat } from "./chat.js";
 import { loadDesk, renderAccount, renderMarket, renderMore, renderPicks, renderPlan } from "./desk.js";
+import { loadSheet, renderCheck } from "./check.js";
 
 // ── DOM ─────────────────────────────────────────────────────────────────────
 
@@ -54,7 +55,7 @@ const refreshButton = $("refresh-button");
 const tabbar = $("tabbar");
 const headSub = $("head-sub");
 
-const VIEWS = ["account", "picks", "market", "more", "plan", "login", "home", "all", "detail", "article", "weekly", "chat", "settings"];
+const VIEWS = ["account", "picks", "market", "more", "plan", "check", "login", "home", "all", "detail", "article", "weekly", "chat", "settings"];
 
 // 取得済みの一覧。全銘柄・詳細から使い回すのでここに持つ（再取得を避ける）。
 let overview = null;
@@ -77,7 +78,7 @@ function setBusy(busy) {
 
 /** 今どのタブの画面か。詳細は来た元（銘柄）に、設定はどれにも当てない。 */
 const TAB_OF = {
-  account: "account", picks: "picks", plan: "picks", market: "market",
+  account: "account", picks: "picks", plan: "picks", check: "check", market: "market",
   more: "more", home: "more", all: "more", article: "more", weekly: "more", chat: "more",
 };
 
@@ -294,6 +295,8 @@ async function refreshPushState() {
 //   #/ , #/account  口座（最初の画面）
 //   #/picks         いまの資金で買える候補
 //   #/plan/<code>   注文の準備（株数・損切り・松井証券に入れる内容）
+//   #/check         銘柄チェック（コードを入れる）
+//   #/check/<code>  成長の条件・チャートの形・損切りの案
 //   #/market        相場（地合い・指標・業種）
 //   #/more          その他の画面への一覧
 //   #/ranking       今日の採点（以前のホーム）
@@ -313,6 +316,7 @@ function parseRoute() {
   if (["account", "picks", "market", "more"].includes(parts[0])) return { name: parts[0] };
   if (parts[0] === "ranking") return { name: "home" };
   if (parts[0] === "plan" && parts[1]) return { name: "plan", ticker: decodeURIComponent(parts[1]) };
+  if (parts[0] === "check") return { name: "check", ticker: parts[1] ? decodeURIComponent(parts[1]) : null };
   if (parts[0] === "all") return { name: "all" };
   if (parts[0] === "weekly") return { name: "weekly" };
   if (parts[0] === "chat") return { name: "chat", ticker: parts[1] ? decodeURIComponent(parts[1]) : null };
@@ -372,23 +376,30 @@ async function route({ force = false } = {}) {
     return;
   }
 
-  if (["account", "picks", "market", "plan"].includes(target.name)) {
+  if (["account", "picks", "market", "plan", "check"].includes(target.name)) {
     showView(target.name);
-    const body = target.name === "plan" ? $("plan-body") : $(`view-${target.name}`);
+    const body = ["plan", "check"].includes(target.name) ? $(`${target.name}-body`) : $(`view-${target.name}`);
     const reload = async () => {
       desk = null;
       await route();
     };
     await paint(body, "list", async () => {
-      const [state, data] = await Promise.all([
+      const [state, data, sheet] = await Promise.all([
         ensureDesk({ force }),
         target.name === "account" ? null : ensureOverview({ force }),
+        !target.ticker ? undefined
+          // 注文の準備は、チャートの案が読めなくても使える。銘柄チェックは、読めない理由をそのまま出す
+          : target.name === "plan" ? loadSheet(target.ticker).catch((error) => ({ failed: error.message })) : loadSheet(target.ticker),
       ]);
       if (stale()) return;
       if (target.name === "account") renderAccount(body, state, reload);
       else if (target.name === "picks") renderPicks(body, state, data, sectorLabel);
       else if (target.name === "market") renderMarket(body, state, data, sectorLabel);
-      else renderPlan(body, state, data.rows.find((r) => r.ticker === target.ticker), target.ticker, sectorLabel, reload);
+      else {
+        const row = data.rows.find((r) => r.ticker === target.ticker);
+        if (target.name === "check") renderCheck(body, state, sheet, row, target.ticker, sectorLabel);
+        else renderPlan(body, state, row, target.ticker, sectorLabel, reload, sheet);
+      }
     }, `${target.name}:${target.ticker || ""}`);
     return;
   }

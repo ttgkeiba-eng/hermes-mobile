@@ -16,7 +16,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
-import { answer } from "./mock.mjs";
+import { TABLES, answer } from "./mock.mjs";
 
 // playwright はグローバルに入っているものを使う（このリポジトリは node_modules を持たない）
 const { chromium } = createRequire(import.meta.url)("playwright");
@@ -56,7 +56,7 @@ const check = (name, ok, detail = "") => {
  *   offline  … 更新の通信が落ちる
  *   rejected … 更新トークンが拒否される（400）
  */
-async function newPage({ mode = "ok", session = null, restFirst401 = false } = {}) {
+async function newPage({ mode = "ok", session = null, restFirst401 = false, missing = [] } = {}) {
   const context = await browser.newContext({
     viewport: { width: 390, height: 844 },
     deviceScaleFactor: 2,
@@ -102,7 +102,7 @@ async function newPage({ mode = "ok", session = null, restFirst401 = false } = {
         return route.fulfill({ status: 401, json: { message: "JWT expired" } });
       }
       const table = url.pathname.slice("/rest/v1/".length);
-      const data = answer(table, url);
+      const data = missing.includes(table) ? null : answer(table, url);
       if (data === null) return route.fulfill({ status: 404, json: { message: `mock: ${table}` } });
       return route.fulfill({ json: data });
     }
@@ -152,7 +152,7 @@ async function shot(page, name, { full = true } = {}) {
   const remembered = await page.evaluate(() => localStorage.getItem("hermes.email"));
   check("メールアドレスを覚える", remembered === "kawamura@example.com", remembered);
   // 最初の画面は口座。以前のホームは「その他 → 今日の採点」に移った
-  for (const name of ["account", "picks", "market", "more"]) {
+  for (const name of ["account", "picks", "check", "market", "more"]) {
     await page.locator(`[data-tab=${name}]`).click();
     await page.locator(`#view-${name} > *`).first().waitFor();
     await page.waitForTimeout(200);
@@ -213,6 +213,72 @@ async function shot(page, name, { full = true } = {}) {
   await shot(page, "13_settings", { full: false });
 
   check("画面の表示中に JavaScript のエラーが無い", errors.length === 0, errors.join(" / "));
+  await context.close();
+}
+
+// ── 2b. 銘柄チェック・成長の候補・損切りの選び方 ──
+{
+  const { page, context, errors } = await newPage({ session: fresh });
+  const sheets = TABLES.stock_sheet;
+  const find = (fn) => sheets.find(fn).ticker;
+  const ready = sheets.find((x) => x.summary.state === "ready" && x.growth === "profit" && x.detail.chart.stop_width < 0.1 && x.summary.close < 700);
+  await page.goto(`${BASE}#/picks`);
+  await page.click(".seg >> text=成長");
+  await page.waitForSelector(".pick");
+  const cards = await page.locator(".pick .ticker").allTextContents();
+  check("成長の候補に、赤字の会社・条件に届かない会社が出ない", cards.length > 0 && cards.every((c) => sheets.find((x) => x.ticker === c)?.growth === "profit"), cards.join(","));
+  await shot(page, "20_growth");
+
+  await page.click(`.pick >> text=${ready.ticker}`);
+  await page.waitForSelector(".candle svg");
+  check("候補を押すと、銘柄チェックが開く", (await page.textContent("#check-body .stage-title")) === "形がそろった");
+  check("ローソク足が3か月分（60本）出る", (await page.locator(".candle-body").count()) === 60);
+  await page.click(".seg >> text=6か月");
+  check("6か月に切り替えると120本になる", (await page.locator(".candle-body").count()) === 120);
+  const body = await page.textContent("#check-body");
+  check("売買を勧める言い切りを使わない", !/買いです|買い時|上がります|おすすめ|的中/.test(body));
+  await shot(page, "21_check");
+
+  await page.click("text=注文の準備へ");
+  await page.waitForSelector(".plan-out .money-total");
+  const stopInput = page.locator("#plan-body .form-grid input").nth(1);
+  const chartStop = await stopInput.inputValue();
+  check("形がそろった銘柄は、チャートの損切りの案から始まる", Number(chartStop) === Math.ceil(ready.summary.stop), `${chartStop}`);
+  await page.click(".seg >> text=決めた幅");
+  const fixed = await stopInput.inputValue();
+  check("決めた幅に切り替えられる", Number(fixed) === Math.ceil(Number((ready.summary.close * 0.92).toFixed(6))), `${fixed}`);
+  await page.fill("#plan-body .form-grid input >> nth=0", String(ready.summary.close + 10));
+  check("決めた幅は、買う値段を変えると付いてくる", (await stopInput.inputValue()) !== fixed);
+  await page.click(".seg >> text=チャートの案");
+  await page.click("button.chip >> text=押し目");
+  if (await page.locator(".check input").count()) await page.check(".check input");
+  await shot(page, "22_plan_chart_stop");
+
+  await page.goto(`${BASE}#/check/${find((x) => x.summary.state === "skip")}`);
+  await page.waitForSelector("#check-body .word-skip");
+  check("流れが下降の銘柄は「見送り」", (await page.textContent("#check-body .hero")).includes("流れが下降"));
+  await page.fill(".sheet-search input", "ｱ1");
+  await page.click(".sheet-search button");
+  check("コードの形が違えば、その場で知らせる", (await page.textContent("#check-body .form-message")).includes("4文字"));
+  await page.fill(".sheet-search input", "9998");
+  await page.click(".sheet-search button");
+  await page.waitForSelector("#check-body .alert");
+  check("採点していない銘柄は、データが無いと出す", (await page.textContent("#check-body .alert")).includes("9998"));
+  check("銘柄チェックまわりに JavaScript のエラーが無い", errors.length === 0, errors.join(" / "));
+  await context.close();
+}
+
+// ── 2c. 表がまだ無い（公開が先になった場合）──
+{
+  const { page, context } = await newPage({ session: fresh, missing: ["stock_sheet"] });
+  await page.goto(`${BASE}#/picks`);
+  await page.click(".seg >> text=成長");
+  check("成長の表が無くても画面が出て、準備中と分かる", (await page.textContent("#view-picks")).includes("まだ用意されていません"));
+  await page.click(".seg >> text=割安");
+  await page.waitForSelector(".pick");
+  await page.click(".pick >> nth=0");
+  await page.waitForSelector("#plan-body .form-grid");
+  check("表が無くても、割安の候補と注文の準備は今までどおり使える", !(await page.textContent("#plan-body")).includes("チャートの案"));
   await context.close();
 }
 

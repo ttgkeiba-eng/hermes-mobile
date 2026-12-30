@@ -393,6 +393,102 @@ export function divergingBars(rows) {
   return list;
 }
 
+/**
+ * ローソク足と売買代金。上げた日は白抜き、下げた日は塗り（色だけに頼らない）。
+ *
+ * @param {object[]} bars   { label, head, open, high, low, close, va, ma }  古い順
+ * @param {object[]} levels { value, name, kind }  kind は "stop" か "level"。値段の横線
+ */
+export function candleChart(bars, levels = [], { ariaLabel = "" } = {}) {
+  if (bars.length < 2) return null;
+  const W = 360;
+  const H = 268;
+  const pad = { top: 10, right: 62, left: 4 };
+  const plotH = 184; // 値段
+  const vaTop = pad.top + plotH + 12;
+  const vaH = 34; // 売買代金
+  const plotW = W - pad.left - pad.right;
+  const slot = plotW / bars.length;
+  const body = Math.max(1.4, Math.min(7, slot - 1.6));
+  const x = (i) => pad.left + (i + 0.5) * slot;
+
+  // 遠すぎる節目まで入れると足が潰れるので、見えている値幅の外に大きく出る線は描かない
+  const top = Math.max(...bars.map((b) => b.high));
+  const bottom = Math.min(...bars.map((b) => b.low));
+  const room = (top - bottom) * 0.3;
+  const shown = levels.filter((l) => l.value > bottom - room && l.value < top + room);
+  const { lo, hi, ticks } = niceRange(Math.min(bottom, ...shown.map((l) => l.value)), Math.max(top, ...shown.map((l) => l.value)), { count: 4 });
+  const y = (v) => pad.top + (1 - (v - lo) / (hi - lo)) * plotH;
+  const vaMax = Math.max(...bars.map((b) => b.va || 0)) || 1;
+
+  const wrap = el("figure", "chart candle");
+  const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": ariaLabel });
+  const right = W - pad.right;
+
+  // 右端に書く値（名前は2文字まで）。横線と終値を優先し、重なる目盛りの数字は出さない
+  const last = bars[bars.length - 1];
+  const tags = [...shown.map((l) => ({ ...l, at: y(l.value) })), { value: last.close, name: "終値", kind: "close", at: y(last.close) }].sort((a, b) => a.at - b.at);
+  for (let i = 1; i < tags.length; i += 1) tags[i].at = Math.max(tags[i].at, tags[i - 1].at + 13);
+  const over = tags[tags.length - 1].at - (pad.top + plotH);
+  if (over > 0) for (let i = tags.length - 1, limit = pad.top + plotH; i >= 0; i -= 1, limit -= 13) tags[i].at = Math.min(tags[i].at, limit);
+
+  for (const t of ticks) {
+    svg.append(svgEl("line", { x1: pad.left, x2: right, y1: y(t), y2: y(t), class: "grid" }));
+    if (tags.some((g) => Math.abs(g.at - y(t)) < 12)) continue;
+    const label = svgEl("text", { x: right + 5, y: y(t) + 3.5, class: "tick" });
+    label.textContent = t.toLocaleString("ja-JP");
+    svg.append(label);
+  }
+  for (const l of shown) svg.append(svgEl("line", { x1: pad.left, x2: right, y1: y(l.value), y2: y(l.value), class: `level ${l.kind}` }));
+
+  bars.forEach((b, i) => {
+    const up = b.close >= b.open;
+    const kind = up ? "up" : "down";
+    const [high, low] = [y(Math.max(b.open, b.close)), y(Math.min(b.open, b.close))];
+    svg.append(svgEl("path", { d: `M${x(i)},${y(b.high)}V${high}M${x(i)},${low}V${y(b.low)}`, class: `wick ${kind}` }));
+    svg.append(svgEl("rect", { x: x(i) - body / 2, y: high, width: body, height: Math.max(1, low - high), class: `candle-body ${kind}` }));
+    const h = ((b.va || 0) / vaMax) * vaH;
+    svg.append(svgEl("rect", { x: x(i) - body / 2, y: vaTop + vaH - h, width: body, height: h, class: "bar" }));
+  });
+  const ma = bars.map((b, i) => (Number.isFinite(b.ma) ? `${x(i)},${y(Math.min(hi, Math.max(lo, b.ma)))}` : null)).filter(Boolean);
+  if (ma.length > 1) svg.append(svgEl("path", { d: `M${ma.join(" L")}`, class: "ma" }));
+
+  for (const t of tags) {
+    const name = svgEl("text", { x: right + 5, y: t.at + 4, class: "tick" });
+    name.textContent = t.name;
+    const value = svgEl("text", { x: right + 27, y: t.at + 4, class: "end-label" });
+    value.textContent = Math.round(t.value).toLocaleString("ja-JP");
+    svg.append(name, value);
+  }
+  svg.append(svgEl("line", { x1: pad.left, x2: right, y1: vaTop + vaH, y2: vaTop + vaH, class: "axis" }));
+  const vaName = svgEl("text", { x: right + 5, y: vaTop + 10, class: "tick" });
+  vaName.textContent = "売買代金";
+  svg.append(vaName);
+  for (const i of [0, Math.round((bars.length - 1) / 2), bars.length - 1]) {
+    const t = svgEl("text", { x: x(i), y: H - 8, class: "tick", "text-anchor": i === 0 ? "start" : i === bars.length - 1 ? "end" : "middle" });
+    t.textContent = bars[i].label;
+    svg.append(t);
+  }
+
+  const cursor = svgEl("line", { y1: pad.top, y2: vaTop + vaH, class: "cursor" });
+  cursor.style.display = "none";
+  svg.append(cursor);
+  wrap.append(svg);
+  const price = (v) => v.toLocaleString("ja-JP");
+  attachTooltip(wrap, svg, {
+    count: bars.length, width: W, xAt: x,
+    pick: (i) => {
+      const b = bars[i];
+      return { x: x(i), lines: [b.head, `始 ${price(b.open)}　高 ${price(b.high)}`, `安 ${price(b.low)}　終 ${price(b.close)}`, `売買代金 ${Math.round(b.va || 0).toLocaleString("ja-JP")}百万円`] };
+    },
+    onSelect: (i) => {
+      cursor.style.display = i >= 0 ? "" : "none";
+      if (i >= 0) { cursor.setAttribute("x1", x(i)); cursor.setAttribute("x2", x(i)); }
+    },
+  });
+  return wrap;
+}
+
 /** 小さな推移の線（ヒーローカード用）。軸も数字も持たない。 */
 export function sparkline(values, { width = 96, height = 30 } = {}) {
   const finite = values.filter(Number.isFinite);

@@ -3,6 +3,7 @@
 // 読む表:
 //   daily_context    … VPS が毎日書く、相場・業種・銘柄ごとの終値など（読み取りのみ）
 //   daily_closes     … VPS が毎日書く、銘柄ごとの終値（1306 を含む。読み取りのみ）
+//   stock_sheet      … VPS が毎日書く、成長とチャートの判定（読み取りのみ。1銘柄の画面は check.js）
 //   account_settings / account_trades / account_plans / account_cash … 本人だけが読み書きできる口座の記録
 //
 // 計算は ledger.js。ここは取得と描画だけ。どの画面も「買い」とは言い切らない。
@@ -11,21 +12,21 @@
 import { rest, select } from "./session.js";
 import { barList, divergingBars, tableView } from "./charts.js";
 import {
-  BENCH, DEFAULT_SETTINGS, EXIT_REASONS, HIGH_SIGMA, LOT, buildLedger, decodeCsv, jstDay, planFor, readTradeCsv, riskBudget, sellLine, sizeTrade, stageWorsened, stopPrice, withKeys,
+  BENCH, DEFAULT_SETTINGS, EXIT_REASONS, HIGH_SIGMA, LOT, STOP_KINDS, buildLedger, checkWord, decodeCsv, growthPicks, jstDay, planFor, readTradeCsv, riskBudget, sellLine, sizeTrade, stageWorsened, stopPrice, withKeys,
 } from "./ledger.js";
 
-const el = (tag, className, text) => {
+export const el = (tag, className, text) => {
   const node = document.createElement(tag);
   if (className) node.className = className;
   if (text !== undefined && text !== null) node.textContent = text;
   return node;
 };
-const yen = (v) => (Number.isFinite(v) ? `${Math.round(v).toLocaleString("ja-JP")}円` : "—");
+export const yen = (v) => (Number.isFinite(v) ? `${Math.round(v).toLocaleString("ja-JP")}円` : "—");
 const signedYen = (v) => (Number.isFinite(v) ? `${v > 0 ? "+" : v < 0 ? "−" : "±"}${Math.abs(Math.round(v)).toLocaleString("ja-JP")}円` : "—");
-const pct = (v, digits = 1) => (Number.isFinite(v) ? `${v > 0 ? "+" : v < 0 ? "−" : "±"}${Math.abs(v * 100).toFixed(digits)}%` : "—");
-const plainPct = (v, digits = 0) => (Number.isFinite(v) ? `${(v * 100).toFixed(digits)}%` : "—");
-const tone = (v) => (v > 0 ? "up" : v < 0 ? "down" : "flat");
-const fmtDay = (iso) => (iso ? iso.slice(5).replace("-", "/") : "—");
+export const pct = (v, digits = 1) => (Number.isFinite(v) ? `${v > 0 ? "+" : v < 0 ? "−" : "±"}${Math.abs(v * 100).toFixed(digits)}%` : "—");
+export const plainPct = (v, digits = 0) => (Number.isFinite(v) ? `${(v * 100).toFixed(digits)}%` : "—");
+export const tone = (v) => (v > 0 ? "up" : v < 0 ? "down" : "flat");
+export const fmtDay = (iso) => (iso ? iso.slice(5).replace("-", "/") : "—");
 const today = () => new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Tokyo" }).format(new Date());
 const addDays = (iso, n) => {
   const d = new Date(`${iso}T00:00:00Z`);
@@ -33,7 +34,7 @@ const addDays = (iso, n) => {
   return d.toISOString().slice(0, 10);
 };
 
-function block(title, note) {
+export function block(title, note) {
   const node = el("section", "block");
   const head = el("div", "block-head");
   head.append(el("h2", null, title));
@@ -41,13 +42,13 @@ function block(title, note) {
   node.append(head);
   return node;
 }
-function button(text, className, onClick) {
+export function button(text, className, onClick) {
   const b = el("button", className, text);
   b.type = "button";
   b.addEventListener("click", onClick);
   return b;
 }
-function segmented(options, current, onPick, label) {
+export function segmented(options, current, onPick, label) {
   const box = el("div", "segmented");
   box.setAttribute("role", "group");
   box.setAttribute("aria-label", label);
@@ -58,7 +59,7 @@ function segmented(options, current, onPick, label) {
   }
   return box;
 }
-function facts(rows) {
+export function facts(rows) {
   const list = el("dl", "facts");
   for (const [label, value, kind] of rows) {
     const line = el("div", "fact");
@@ -82,7 +83,7 @@ function field(label, attrs) {
 
 // ── 取得 ────────────────────────────────────────────────────────────────────
 
-const isMissingTable = (error) => /HTTP 404/.test(String(error?.message));
+export const isMissingTable = (error) => /HTTP 404/.test(String(error?.message));
 
 const PAGE = 1000; // PostgREST の1回の上限
 /** 売買した銘柄と 1306 の終値。最初の約定日から後を、上限で切れないように順に取る。 */
@@ -114,9 +115,12 @@ async function loadStages(trades) {
 
 /** 相場と口座をまとめて取る。表がまだ無い（準備前）ときは、その旨を持って返す。 */
 export async function loadDesk() {
-  const [context, account] = await Promise.all([
+  const [context, growth, account] = await Promise.all([
     select("daily_context?select=run_date,payload&order=run_date.desc&limit=1")
       .then((rows) => rows[0] || null)
+      .catch((error) => { if (isMissingTable(error)) return null; throw error; }),
+    // 成長の条件を満たした銘柄の一覧（日足は入れない。軽い）。表がまだ無ければ null
+    select("stock_sheet?select=ticker,run_date,summary&growth=eq.profit&order=run_date.desc,ticker.asc&limit=1000")
       .catch((error) => { if (isMissingTable(error)) return null; throw error; }),
     Promise.all([
       select("account_settings?select=*&limit=1"),
@@ -139,6 +143,8 @@ export async function loadDesk() {
   return {
     ready: account !== null, hasSettings: settingsRows.length > 0,
     contextDate: context?.run_date || null, context: payload, stocks: payload.stocks || {},
+    // 母集団から外れた銘柄の行は古い日付のまま残るので、一番新しい日の分だけを使う
+    growth: growth && growth.filter((x) => x.run_date === growth[0].run_date),
     settings, trades, extra, stages, plans: planMap, ledger, budget: riskBudget(ledger, settings, planMap),
   };
 }
@@ -149,7 +155,7 @@ const upsert = (table, conflict, rows, mode = "merge") => rest(`${table}?on_conf
   body: JSON.stringify(rows),
 });
 const saveTrades = (trades, source) => upsert("account_trades", "owner,dedupe_key",
-  trades.map(({ trade_date, ticker, name, side, qty, price, fee, dedupe_key, exit_reason }) => ({ trade_date, ticker, name, side, qty, price, fee: fee || 0, dedupe_key, exit_reason: exit_reason || null, source })), "ignore");
+  trades.map(({ trade_date, ticker, name, side, qty, price, fee, dedupe_key, exit_reason, stop_kind }) => ({ trade_date, ticker, name, side, qty, price, fee: fee || 0, dedupe_key, exit_reason: exit_reason || null, ...(stop_kind ? { stop_kind } : {}), source })), "ignore");
 
 function notReady(root) {
   const box = el("div", "error-box");
@@ -240,7 +246,7 @@ export function renderAccount(root, desk, reload) {
   if (accountState.panel === "match") record.append(matchPanel(desk, reload));
   root.append(record);
 
-  root.append(versusBlock(ledger), resultBlock(ledger, reload), settingsPanel(desk, reload));
+  root.append(versusBlock(ledger), resultBlock(ledger, settings, reload), settingsPanel(desk, reload));
   return undefined;
 }
 
@@ -262,7 +268,7 @@ function versusBlock(ledger) {
   return box;
 }
 
-function resultBlock(ledger, reload) {
+function resultBlock(ledger, settings, reload) {
   const stats = ledger.stats;
   const result = block("終わった取引の成績", stats ? `${stats.n} 回` : null);
   if (!stats) {
@@ -281,6 +287,8 @@ function resultBlock(ledger, reload) {
     ["勝ちの平均", signedYen(stats.avgWin ?? NaN), "up"],
     ["負けの平均", signedYen(stats.avgLoss ?? NaN), "down"],
   ]));
+  // 乱数の株価（1日2.5%の値動き）に今の売り方を当てた目安。決まりを変えたら当てはまらない
+  if (settings.stop_pct === 8 && settings.trail_pct === 10) c.append(el("p", "note", "比べる目安：でたらめに買っても、いまの売り方なら勝率は約33%、勝ちの大きさは負けの約2倍になります。それより良いかと、上の1306との差の両方を見てください。"));
   if (stats.n < 30) c.append(el("p", "note", `まだ ${stats.n} 回です。30回ほどたまるまでは、偶然の影響が大きい数字です。`));
   result.append(c);
 
@@ -302,8 +310,8 @@ function resultBlock(ledger, reload) {
     rule.append(f.wrap, msg);
   }
   result.append(rule);
-  result.append(tableView("取引を1件ずつ見る", ["売った日", "銘柄", "損益", "途中の最高", "途中の最安", "1306なら"],
-    ledger.closed.slice().reverse().map((x) => [fmtDay(x.date), `${x.ticker} ${x.name || ""}`, `${signedYen(x.pnl)}（${pct(x.rate)}）`, pct(x.best ?? NaN), pct(x.worst ?? NaN), signedYen(x.benchPnl ?? NaN)])));
+  result.append(tableView("取引を1件ずつ見る", ["売った日", "銘柄", "損益", "途中の最高", "途中の最安", "1306なら", "損切りの決め方"],
+    ledger.closed.slice().reverse().map((x) => [fmtDay(x.date), `${x.ticker} ${x.name || ""}`, `${signedYen(x.pnl)}（${pct(x.rate)}）`, pct(x.best ?? NaN), pct(x.worst ?? NaN), signedYen(x.benchPnl ?? NaN), STOP_KINDS[x.stopKind] || "—"])));
   return result;
 }
 const exitOptions = () => [["", "売った理由を選ぶ"], ...Object.entries(EXIT_REASONS).map(([k, v]) => [k, v.label])];
@@ -487,7 +495,7 @@ function manualPanel(desk, reload, preset = {}) {
     const side = f.side.input.value;
     if (side === "sell" && (desk.ledger.positions.find((p) => p.ticker === ticker)?.qty || 0) < qty) throw new Error("持っている株数より多い売りです。");
     if (side === "sell" && !exitF.input.value) throw new Error("売った理由を選んでください。");
-    const trade = { trade_date: f.date.input.value, ticker, name: desk.stocks[ticker]?.name || "", side, qty, price, fee: 0, exit_reason: side === "sell" ? exitF.input.value : null };
+    const trade = { trade_date: f.date.input.value, ticker, name: desk.stocks[ticker]?.name || "", side, qty, price, fee: 0, exit_reason: side === "sell" ? exitF.input.value : null, stop_kind: side === "buy" ? preset.stopKind : null };
     // 同じ内容が既にあるときは次の番号になる（CSV を後で読んでも二重にならない鍵）
     const same = desk.trades.filter((t) => t.trade_date === trade.trade_date && t.ticker === ticker && t.side === side && Number(t.qty) === qty && Number(t.price) === price);
     await saveTrades([withKeys([...same, trade]).at(-1)], "manual");
@@ -531,9 +539,9 @@ function settingsPanel(desk, reload) {
 
 const PICK_TOP = 30; // Hermes の上位いくつから探すか
 const PICK_SHOW = 10; // 1日に見る候補は10銘柄まで
-const pickState = { mode: "split" };
+export const pickState = { mode: "split", style: "value" };
 
-function cautions(row, stock, desk) {
+export function cautions(row, stock, desk) {
   const out = [];
   if (desk.ledger.positions.some((p) => p.ticker === row.ticker)) out.push("保有中");
   else if (stock.sector && desk.ledger.positions.some((p) => p.sector === stock.sector)) out.push("保有と同じ業種");
@@ -544,11 +552,12 @@ function cautions(row, stock, desk) {
 
 export function renderPicks(root, desk, overview, sectorName) {
   root.textContent = "";
-  dateHead(root, desk, `Hermes の上位 ${PICK_TOP} から`);
-  root.append(segmented([["split", "2銘柄に分ける"], ["single", "1銘柄だけ"]], pickState.mode, (mode) => {
-    pickState.mode = mode;
-    renderPicks(root, desk, overview, sectorName);
-  }, "資金の分け方"));
+  const growth = pickState.style === "growth";
+  dateHead(root, desk, growth ? "業績が伸びている銘柄から" : `Hermes の上位 ${PICK_TOP} から`);
+  const pick = (key) => (value) => { pickState[key] = value; renderPicks(root, desk, overview, sectorName); };
+  root.append(segmented([["value", "割安"], ["growth", "成長"]], pickState.style, pick("style"), "探し方"));
+  root.append(segmented([["split", "2銘柄に分ける"], ["single", "1銘柄だけ"]], pickState.mode, pick("mode"), "資金の分け方"));
+  if (growth) return growthList(root, desk, sectorName);
 
   const fit = [];
   const over = [];
@@ -591,11 +600,53 @@ export function renderPicks(root, desk, overview, sectorName) {
   }
   if (missing) root.append(el("p", "note", `終値のデータが無い ${missing} 銘柄は出していません。`));
   root.append(el("p", "disclaimer", "Hermes の順位は、調べる銘柄を絞るためのものです。上がる銘柄を当てる力は、まだ確かめられていません。上位10の平均の成績は、1〜2銘柄の売買には当てはまりません。"));
+  return undefined;
+}
+
+const NOTE_CHIPS = { spike: "直近に急騰", ceiling: "すぐ上に節目", small_base: "前の年の利益が小さい", slowing: "伸びが鈍化", cyclical: "市況の影響" };
+/** 成長の候補。形がそろった銘柄を先に、その中は売買代金の多い順。 */
+function growthList(root, desk, sectorName) {
+  if (!desk.growth) {
+    root.append(el("p", "empty", "成長の一覧は、まだ用意されていません。データベースの準備と、夜の更新が終わると出ます。"));
+    return undefined;
+  }
+  const { fit, over } = growthPicks(desk.growth, (s) => (s.close > 0
+    ? sizeTrade({ price: s.close, stop: Math.ceil(s.stop || stopPrice(s.close, desk.settings.stop_pct)), ledger: desk.ledger, budget: desk.budget, mode: pickState.mode }) : null));
+  const day = desk.growth[0]?.run_date;
+  if (day && day !== desk.contextDate) root.append(el("p", "alert", `${fmtDay(day)} の判定です。新しい判定がまだ届いていません。`));
+  const sec = block("いまの資金で買える成長の銘柄", `${Math.min(fit.length, PICK_SHOW)} / ${desk.growth.length} 銘柄`);
+  if (!fit.length) sec.append(el("p", "empty", desk.ledger.paused ? "一時停止の線まで減っているため、候補を出していません。" : "条件を満たした銘柄のうち、いまの資金で100株買えて、流れが下降でないものはありません。"));
+  for (const { row, plan } of fit.slice(0, PICK_SHOW)) {
+    const s = row.summary;
+    const word = checkWord(s, plan);
+    const card = el("a", "card compact pick");
+    card.href = `#/check/${encodeURIComponent(row.ticker)}`;
+    const head = el("div", "position-head");
+    const label = el("div", "position-name");
+    label.append(el("span", "ticker", row.ticker), el("strong", null, s.name || ""));
+    const price = el("div", "position-pnl mono");
+    price.append(el("strong", null, yen(s.close)), el("span", tone(s.chg1), pct(s.chg1)));
+    head.append(label, price);
+    const line = el("p", "pick-line mono");
+    line.append(el("span", null, `${plan.shares}株 ${yen(plan.amount)}`), el("span", "down", `損切りで −${yen(plan.loss)}`));
+    const chips = el("div", "chips");
+    chips.append(el("span", word.key === "ready" ? "chip gold" : "chip", word.key === "ready" ? s.form : word.label), el("span", "chip", `売上 ${pct(s.sales, 0)}`), el("span", "chip", `営業利益 ${pct(s.op, 0)}`), el("span", "chip", sectorName(s.sector) || "業種不明"));
+    for (const c of [...s.notes.map((k) => NOTE_CHIPS[k]).filter(Boolean), ...cautions({ ticker: row.ticker }, desk.stocks[row.ticker] || {}, desk)]) chips.append(el("span", "chip warn", c));
+    card.append(head, line, chips);
+    sec.append(card);
+  }
+  root.append(sec);
+  if (over.length) {
+    root.append(tableView(`いまは出していない成長の銘柄（${over.length}）`, ["銘柄", "終値", "理由"],
+      over.map(({ row, plan }) => [`${row.ticker} ${row.summary.name || ""}`, yen(row.summary.close), checkWord(row.summary, plan).reason || "終値が無い"])));
+  }
+  root.append(el("p", "disclaimer", "直近の2つの四半期とも売上が15%以上伸び、利益も伸びている黒字の会社です。このあと上がりやすいかは、まだ確かめられていません。記録をためて、2027年の秋ごろに Hermes の平均・1306 と比べます。"));
+  return undefined;
 }
 
 // ── 注文の準備 ──────────────────────────────────────────────────────────────
 
-export function renderPlan(root, desk, row, ticker, sectorName, reload) {
+export function renderPlan(root, desk, row, ticker, sectorName, reload, sheet = null) {
   root.textContent = "";
   if (!desk.ready) return notReady(root);
   const stock = desk.stocks[ticker] || {};
@@ -604,15 +655,34 @@ export function renderPlan(root, desk, row, ticker, sectorName, reload) {
   head.append(el("p", "note", [row ? `Hermes ${row.rank}位` : null, sectorName(row?.sector || stock.sector), stock.close ? `終値 ${yen(stock.close)}` : null].filter(Boolean).join(" ・ ")));
   root.append(head);
 
+  if (sheet?.summary) root.append(button("成長とチャートを見る", "ghost", () => { location.hash = `#/check/${encodeURIComponent(ticker)}`; }));
+
   const form = el("div", "card compact form");
   const priceF = field("買う値段（円）", { type: "number", inputmode: "decimal", min: "1", step: "any", value: stock.close || "" });
   const stopF = field("損切りの値（円）", { type: "number", inputmode: "decimal", min: "1", step: "any", value: stock.close ? stopPrice(stock.close, desk.settings.stop_pct) : "" });
+  // 損切りの決め方：決めた幅（−8%）か、チャートの案（直近の安値の少し下）。値を書き換えたら「自分で入れた値」
+  const chartStop = sheet?.summary?.stop && sheet.run_date === desk.contextDate ? Math.ceil(sheet.summary.stop) : null;
+  let stopKind = "pct";
+  const stopBox = el("div", "form");
+  const drawStop = () => {
+    stopBox.textContent = "";
+    if (sheet?.failed) stopBox.append(el("p", "note", `チャートの案を読み込めませんでした（${sheet.failed}）。`));
+    if (!chartStop) return;
+    stopBox.append(segmented([["pct", `決めた幅 −${desk.settings.stop_pct}%`], ["chart", `チャートの案 ${yen(chartStop)}`]], stopKind, pickStop, "損切りの決め方"));
+    if (stopKind === "chart") stopBox.append(el("p", "note", `直近の安値の少し下です（終値から −${plainPct(sheet.detail.chart.stop_width, 1)}）。近すぎると、ふだんの値動きで売れてしまいます。`));
+  };
+  const setStop = () => {
+    const price = Number(priceF.input.value);
+    if (stopKind === "chart") stopF.input.value = chartStop;
+    else if (stopKind === "pct" && price > 0) stopF.input.value = stopPrice(price, desk.settings.stop_pct);
+  };
+  const pickStop = (kind) => { stopKind = kind; setStop(); drawStop(); draw(); };
   const whyF = field("買う理由（あとで見直すため）", { type: "text", maxlength: "200", placeholder: "例：業績の伸びに対して割安" });
   const grid = el("div", "form-grid");
   grid.append(priceF.wrap, stopF.wrap);
   const quick = el("div", "chips");
-  for (const text of ["質のある割安", "成長", "高値の更新", "業績の修正"]) quick.append(button(text, "chip", () => { whyF.input.value = text; draw(); }));
-  form.append(grid, whyF.wrap, quick);
+  for (const text of ["質のある割安", "成長", "高値の更新", "押し目", "業績の修正"]) quick.append(button(text, "chip", () => { whyF.input.value = text; draw(); }));
+  form.append(stopBox, grid, whyF.wrap, quick);
   const earningsF = field("決算をまたぐかもしれないと分かっている", { type: "checkbox" });
   earningsF.wrap.className = "check";
   if (stock.earnings) form.append(el("p", "alert", `決算：${stock.earnings}。発表で大きく下げると、損切りの値より安く売れることがあります。`), earningsF.wrap);
@@ -620,7 +690,6 @@ export function renderPlan(root, desk, row, ticker, sectorName, reload) {
   const out = el("div", "plan-out");
   root.append(form, out);
 
-  let stopTouched = false;
   const draw = () => {
     out.textContent = "";
     const price = Number(priceF.input.value);
@@ -669,17 +738,17 @@ export function renderPlan(root, desk, row, ticker, sectorName, reload) {
     const done = el("details", "edit");
     done.append(el("summary", null, "約定したら、ここで記録する"));
     done.addEventListener("toggle", () => {
-      if (done.open && done.childElementCount === 1) done.append(manualPanel(desk, reload, { ticker, qty: plan.shares, price, stop, reason: whyF.input.value.trim() }));
+      if (done.open && done.childElementCount === 1) done.append(manualPanel(desk, reload, { ticker, qty: plan.shares, price, stop, stopKind, reason: whyF.input.value.trim() }));
     });
     out.append(done);
   };
-  priceF.input.addEventListener("input", () => {
-    const price = Number(priceF.input.value);
-    if (!stopTouched && price > 0) stopF.input.value = stopPrice(price, desk.settings.stop_pct);
-    draw();
-  });
-  stopF.input.addEventListener("input", () => { stopTouched = true; draw(); });
+  priceF.input.addEventListener("input", () => { if (stopKind === "pct") setStop(); draw(); });
+  stopF.input.addEventListener("input", () => { stopKind = "own"; drawStop(); draw(); });
   whyF.input.addEventListener("input", draw);
+  // 形がそろった銘柄は、銘柄チェックの画面と同じ値から始める
+  if (chartStop && sheet.summary.state === "ready") stopKind = "chart";
+  setStop();
+  drawStop();
   draw();
   return undefined;
 }
@@ -776,7 +845,7 @@ export function renderMore(root) {
   root.textContent = "";
   const list = el("div", "rows");
   for (const [href, title, text] of [
-    ["#/ranking", "今日の採点", "1位・上位10・点数の分布・ウォッチリスト"], ["#/all", "全銘柄", "検索と並べ替え"], ["#/article", "記事", "その日の note 記事"],
+    ["#/check", "銘柄チェック", "成長の条件・チャートの形・損切りの案"], ["#/ranking", "今日の採点", "1位・上位10・点数の分布・ウォッチリスト"], ["#/all", "全銘柄", "検索と並べ替え"], ["#/article", "記事", "その日の note 記事"],
     ["#/weekly", "週次", "今週の候補TOP5と点数の変動"], ["#/chat", "質問", "Hermes に聞く"], ["#/settings", "設定", "通知とログイン"],
   ]) {
     const a = el("a", "more-row");
