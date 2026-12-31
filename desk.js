@@ -603,7 +603,7 @@ export function renderPicks(root, desk, overview, sectorName) {
   return undefined;
 }
 
-const NOTE_CHIPS = { spike: "直近に急騰", ceiling: "すぐ上に節目", small_base: "前の年の利益が小さい", slowing: "伸びが鈍化", cyclical: "市況の影響" };
+const NOTE_CHIPS = { spike: "直近に急騰", small_base: "前の年の利益が小さい", slowing: "伸びが鈍化", cyclical: "市況の影響" };
 /** 成長の候補。形がそろった銘柄を先に、その中は売買代金の多い順。 */
 function growthList(root, desk, sectorName) {
   if (!desk.growth) {
